@@ -21,7 +21,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 
 from . import bambu_dialect as bd
-from . import matching, sliced3mf
+from . import filament_export, matching, sliced3mf
 from .bambuddy import (
     CLOUDFLARE_FREE_UPLOAD_LIMIT_MB,
     REQUIRED_PERMISSIONS,
@@ -70,6 +70,10 @@ DEVICE_STATUS_TIMEOUT_S = 8
 # While Bambuddy does not answer, the Device tab keeps the last known status this long,
 # then shows the printer offline; the user is told once.
 STATUS_STALE_S = 30
+# Bambuddy's slot presets (bambu_dialect.slot_filament_ids) change only when a slot is
+# configured, which changes the slot's filament id too; read them again then, and at most this
+# often otherwise.
+SLOT_PRESETS_TTL_S = 30.0
 CAMERA_FPS = 10  # Bambuddy's default for /camera/stream
 NO_THREADS = (
     "The plugin is not allowed to start its background threads. Restart OrcaSlicer, open the "
@@ -343,6 +347,8 @@ def sha256_of(path: str) -> str:
 class Service:
     def __init__(self, host, storage_dir: str | None):
         self.host = host
+        self.storage_dir = storage_dir
+        self._slot_presets: dict[int, tuple[float, tuple, dict]] = {}  # printer id -> (read at, slot ids, rows)
         self.state = StateStore(storage_dir)
         self.cfg = merge_settings({})
         self.client: BambuddyClient | None = None
@@ -577,6 +583,52 @@ class Service:
 
     def focus(self, printer_id: int | None) -> None:
         self._focus_printer = printer_id
+
+    def export_filaments(self, collect) -> None:
+        """Write the ticked library filaments for Bambuddy's import (filament_export.py).
+
+        UI thread: ``collect`` reads OrcaSlicer's presets. The file goes to the plugin's storage
+        folder, inside OrcaSlicer's data folder, which plugins may write without a prompt
+        (PluginAuditManager.cpp, add_global_allowed_root(data_dir())). Anywhere else, creating
+        a file asks every time: OrcaSlicer keeps no grant for file creation.
+        """
+        reply = {"type": "filaments_exported", "ok": False}
+        if not self.storage_dir:
+            reply["error"] = "OrcaSlicer gave the plugin no storage folder, so there is nowhere to write the file."
+            self.host.post_page(reply)
+            return
+        try:
+            candidates = collect()
+            os.makedirs(self.storage_dir, exist_ok=True)
+            result = filament_export.export(candidates, os.path.join(self.storage_dir, filament_export.ZIP_NAME))
+        except Exception as e:  # noqa: BLE001 - plugin API or file errors, shown in the tab
+            log.warning("Filament export failed", exc_info=True)
+            reply["error"] = f"Export failed: {e}"
+            self.host.post_page(reply)
+            return
+        if result.unknown_keys:
+            log.info("Filament export: options without a known kind, written as serialized: %s", sorted(result.unknown_keys))
+        log.info(
+            "Filament export: %d presets to %s, %d built into Bambuddy, %d not in the library table",
+            len(result.exported), result.path, len(result.built_in), len(result.unknown),
+        )
+        reply.update(
+            ok=True,
+            path=result.path,
+            exported=result.exported,
+            built_in=len(result.built_in),
+            unknown=result.unknown,
+        )
+        self.host.post_page(reply)
+
+    def show_filament_export(self) -> None:
+        """Open the folder of the exported .zip in the file manager. Call it on the UI thread."""
+        if not self.storage_dir:
+            return
+        if self.network_grant is None:
+            self.submit(self.host.open_url, self.storage_dir)
+        else:
+            self.host.open_url(self.storage_dir)
 
     def open_bambuddy(self) -> None:
         """Open the Bambuddy dashboard in the browser. Call it on the UI thread.
@@ -944,11 +996,13 @@ class Service:
         if not dev or client is None or printer is None:
             return
         a = self.agent
+        answered = False
         try:
             status = client.printer_status(printer["id"], timeout=min(client.conn.timeout, DEVICE_STATUS_TIMEOUT_S))
         except BambuddyError as e:
             status = self._status_failed(dev, printer, e)
         else:
+            answered = True
             if a.failing_since is not None:
                 log.info("Status of %s is back", dev)
                 if a.failure_reported:
@@ -957,8 +1011,38 @@ class Service:
             a.last_status[dev] = status
         # Sticky: an offline status must not turn a two-hotend printer into a one-hotend one.
         a.dual[dev] = a.dual.get(dev, False) or bd.is_dual(printer, status)
+        if answered:
+            slot_presets = self.slot_presets(client, printer["id"], status)
+        else:  # no second request (and timeout) while Bambuddy does not answer
+            slot_presets = (self._slot_presets.get(printer["id"]) or (0, (), {}))[2]
         a.sequence += 1
-        a.emit("local_message", dev, bd.push_status(status, a.sequence, a.dual[dev]))
+        a.emit("local_message", dev, bd.push_status(status, a.sequence, a.dual[dev], slot_presets))
+
+    def slot_presets(self, client: BambuddyClient, printer_id: int, status: dict) -> dict:
+        """Bambuddy's slot presets of a printer, for the filament ids the Device tab reports.
+
+        Read again when a slot's filament id changes, otherwise at most every
+        SLOT_PRESETS_TTL_S. Optional: when they cannot be read (an older Bambuddy, a key without
+        printers:read), the slots are reported as the printer has them.
+        """
+        ids = tuple(
+            (unit.get("id"), tray.get("id"), tray.get("tray_info_idx"))
+            for unit in status.get("ams") or []
+            for tray in unit.get("tray") or []
+        ) + tuple((t.get("id"), t.get("tray_info_idx")) for t in status.get("vt_tray") or [])
+        now = time.monotonic()
+        cached = self._slot_presets.get(printer_id)
+        if cached and cached[1] == ids and now - cached[0] < SLOT_PRESETS_TTL_S:
+            return cached[2]
+        try:
+            rows = client.slot_presets(printer_id, timeout=min(client.conn.timeout, DEVICE_STATUS_TIMEOUT_S))
+        except BambuddyError as e:
+            if cached is None:
+                log.info("Slot presets of printer %s not read: %s", printer_id, e.message)
+            rows = cached[2] if cached else {}
+        rows = rows if isinstance(rows, dict) else {}
+        self._slot_presets[printer_id] = (now, ids, rows)
+        return rows
 
     def _status_failed(self, dev: str, printer: dict, e: BambuddyError) -> dict:
         a = self.agent

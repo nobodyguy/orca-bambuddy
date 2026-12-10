@@ -174,6 +174,18 @@ PAGE_HTML = (
 </div>
 </details>
 
+<details id="filaments-box"><summary>Filaments for Bambuddy</summary>
+<div class="card">
+  <div class="muted" style="font-size:12px">Bambuddy's built-in presets are Bambu's filaments only. This writes the
+   filaments ticked in OrcaSlicer's filament list for the selected printer (Elegoo, FilAr, COEX, addnorth and others) to a
+   file you import in Bambuddy under <i>Profiles &gt; Local &gt; Import</i>. Slots set to these presets (with
+   <i>Configure AMS Slot</i> or by assigning a spool) then sync back into OrcaSlicer as the same filament.</div>
+  <div class="row" style="margin-top:6px"><button id="btn-export-fil">Export ticked filaments</button>
+    <button id="btn-show-fil" style="display:none">Show in folder</button></div>
+  <div id="fil-result" style="margin-top:6px"></div>
+</div>
+</details>
+
 <details id="settings-box"><summary>Settings</summary>
 <div class="card">"""
     + _SETTINGS_FORM
@@ -223,6 +235,8 @@ $("btn-save").onclick = () => {
   for (const k of SECRET) s["clear_" + k] = $("clear_" + k).checked;
   post({type: "save_settings", settings: s});
 };
+$("btn-export-fil").onclick = () => { $("fil-result").textContent = "Exporting..."; post({type: "export_filaments"}); };
+$("btn-show-fil").onclick = () => post({type: "show_filament_export"});
 $("btn-files").onclick = () => post({type: "list_exports"});
 $("files").onchange = () => { if ($("files").value) { $("path").value = $("files").value; post({type: "describe", path: $("files").value}); } };
 $("btn-load").onclick = () => $("path").value && post({type: "describe", path: $("path").value.trim()});
@@ -287,6 +301,16 @@ orca.onMessage(m => {
   } else if (m.type === "check") {
     $("check").className = "err " + (m.level || ""); $("check").textContent = m.message || "";
     $("btn-send").disabled = m.level === "block";
+  } else if (m.type === "filaments_exported") {
+    $("btn-show-fil").style.display = m.ok ? "" : "none";
+    if (!m.ok) { $("fil-result").innerHTML = `<span class="error">${esc(m.error)}</span>`; return; }
+    const n = m.exported.length, notes = [];
+    if (m.built_in) notes.push(`${m.built_in} ticked filament${m.built_in === 1 ? " is" : "s are"} built into Bambuddy already.`);
+    if (m.unknown.length) notes.push(`Not exported, unknown to this plugin version: ${m.unknown.map(esc).join(", ")}.`);
+    $("fil-result").innerHTML = (n ? `<div class="ok">${n} filament${n === 1 ? "" : "s"} written to ${esc(m.path)}</div>` +
+      `<div class="muted" style="font-size:12px">${m.exported.map(esc).join(", ")}</div>` :
+      `<div class="warn">No filaments to export. Tick library filaments in OrcaSlicer's filament list for this printer first.</div>`) +
+      notes.map(t => `<div class="muted" style="font-size:12px">${t}</div>`).join("");
   } else if (m.type === "progress") { $("progress").value = m.pct; $("progress-text").textContent = m.text; }
   else if (m.type === "send_result") {
     $("progress").style.display = "none"; $("progress-text").textContent = "";

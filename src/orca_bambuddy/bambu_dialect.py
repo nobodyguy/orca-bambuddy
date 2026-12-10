@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 
+from .filament_export import library_filament_id
 from .filament_ids import BAMBU_TO_ORCA
 from .matching import normalize_model
 
@@ -126,6 +127,48 @@ def orca_filament_id(tray_info_idx) -> str:
     return BAMBU_TO_ORCA.get(raw, raw)
 
 
+def slot_filament_ids(slot_presets) -> dict[tuple[int, int], tuple[str, str]]:
+    """(ams_id, tray_id) -> (id Bambuddy put in the slot, library id to report instead).
+
+    From Bambuddy's GET /printers/{id}/slot-presets. Two kinds of preset do not reach the slot
+    with an id OrcaSlicer can match: an imported (local_) preset, which Configure AMS Slot gives
+    a generic id (ConfigureAmsSlotModal.tsx, isLocal), and an Orca Cloud (orca_) copy of a
+    library filament, which inherits and has no id of its own. A K profile of another filament
+    also replaces the slot's id with that filament's (printers.py, realigned_to_kprofile). Where
+    such a preset is named after a filament of OrcaSlicer's library, OrcaSlicer is told the
+    library id, so "Sync filaments" selects that preset. The printer keeps its id (and K profile).
+    Only rows that recorded the id they sent qualify (Bambuddy 1.2.x, #3216).
+    """
+    found = {}
+    for row in (slot_presets or {}).values() if isinstance(slot_presets, dict) else ():
+        if not isinstance(row, dict):
+            continue
+        preset_id, sent = str(row.get("preset_id") or ""), str(row.get("tray_info_idx") or "")
+        if not sent or not preset_id.startswith(("local_", "orca_")):
+            continue
+        library_id = library_filament_id(str(row.get("preset_name") or ""))
+        ams_id, tray_id = _num(row.get("ams_id")), _num(row.get("tray_id"))
+        if library_id and ams_id is not None and tray_id is not None:
+            found[(int(ams_id), int(tray_id))] = (sent, library_id)
+    return found
+
+
+def _same_filament_id(a: str, b: str) -> bool:
+    """Bambuddy's comparison (amsHelpers.ts, slotPresetDescribesTray): case and "_nn" ignored."""
+    return a.split("_")[0].upper() == b.split("_")[0].upper()
+
+
+def tray_filament_id(tray: dict, key: tuple[int, int], slot_ids: dict | None) -> str:
+    """The id OrcaSlicer is told for a tray: the library id of the preset Bambuddy configured,
+    while the printer still reports what Bambuddy sent with it (a swapped spool or a slot set
+    elsewhere reports something else), otherwise the translated id."""
+    raw = str(tray.get("tray_info_idx") or "")
+    configured = (slot_ids or {}).get(key)
+    if configured and raw and _same_filament_id(configured[0], raw):
+        return configured[1]
+    return orca_filament_id(raw)
+
+
 # OrcaSlicer's AMS type ids (DevFilaSystem.cpp): 1 AMS, 3 AMS 2 Pro (n3f), 4 AMS HT (n3s).
 AMS_TYPES = {"ams": 1, "n3f": 3, "n3s": 4}
 
@@ -139,7 +182,7 @@ def _ams_info(unit: dict, extruder_map: dict) -> str:
     return format(kind | extruder << 8, "x")
 
 
-def _ams(status: dict, dual: bool = False) -> dict | None:
+def _ams(status: dict, dual: bool = False, slot_ids: dict | None = None) -> dict | None:
     units = status.get("ams") or []
     if not units:
         return None
@@ -158,7 +201,7 @@ def _ams(status: dict, dual: bool = False) -> dict | None:
                     {
                         "tray_type": tray.get("tray_type") or "",
                         "tray_color": (tray.get("tray_color") or "FFFFFFFF").upper(),
-                        "tray_info_idx": orca_filament_id(tray.get("tray_info_idx")),
+                        "tray_info_idx": tray_filament_id(tray, (uid, tid), slot_ids),
                         "tray_sub_brands": tray.get("tray_sub_brands") or "",
                         "tray_id_name": tray.get("tray_id_name") or "",
                         "remain": int(tray.get("remain") or 0),
@@ -230,8 +273,9 @@ def _extruder(status: dict, hotend: int) -> dict:
     }
 
 
-def _external_spool(status: dict, tray_id: int) -> dict:
-    """vir_slot entry: 255 feeds the right hotend, 254 the left one."""
+def _external_spool(status: dict, tray_id: int, slot_ids: dict | None = None) -> dict:
+    """vir_slot entry: 255 feeds the right hotend, 254 the left one. Bambuddy keeps an external
+    spool's slot preset under AMS 255, slot tray_id - 254 (trayIds.ts, externalSlotIndex)."""
     tray = next((t for t in status.get("vt_tray") or [] if _num(t.get("id")) == tray_id), None) or {}
     entry = {"id": str(tray_id)}
     if tray.get("tray_type"):
@@ -239,7 +283,7 @@ def _external_spool(status: dict, tray_id: int) -> dict:
             {
                 "tray_type": tray.get("tray_type") or "",
                 "tray_color": (tray.get("tray_color") or "FFFFFFFF").upper(),
-                "tray_info_idx": orca_filament_id(tray.get("tray_info_idx")),
+                "tray_info_idx": tray_filament_id(tray, (255, tray_id - 254), slot_ids),
                 "tray_sub_brands": tray.get("tray_sub_brands") or "",
                 "nozzle_temp_min": str(tray.get("nozzle_temp_min") or ""),
                 "nozzle_temp_max": str(tray.get("nozzle_temp_max") or ""),
@@ -248,7 +292,7 @@ def _external_spool(status: dict, tray_id: int) -> dict:
     return entry
 
 
-def dual_fields(status: dict) -> dict:
+def dual_fields(status: dict, slot_ids: dict | None = None) -> dict:
     """What makes OrcaSlicer show a printer with two hotends (DeviceManager parse_new_info).
 
     OrcaSlicer reads print.device only when cfg, fun, aux and stat are all present. Empty
@@ -266,12 +310,14 @@ def dual_fields(status: dict) -> dict:
             "extruder": {"state": 2 | active << 4 | active << 8, "info": [_extruder(status, 0), _extruder(status, 1)]},
             "nozzle": {"info": [_nozzle(status, 0), _nozzle(status, 1)]},
         },
-        "vir_slot": [_external_spool(status, 255), _external_spool(status, 254)],
+        "vir_slot": [_external_spool(status, 255, slot_ids), _external_spool(status, 254, slot_ids)],
     }
 
 
-def push_status(status: dict, sequence: int, dual: bool = False) -> str:
-    """A full push_status message from Bambuddy's GET /printers/{id}/status."""
+def push_status(status: dict, sequence: int, dual: bool = False, slot_presets: dict | None = None) -> str:
+    """A full push_status message from Bambuddy's GET /printers/{id}/status (and its
+    GET /printers/{id}/slot-presets, see slot_filament_ids)."""
+    slot_ids = slot_filament_ids(slot_presets)
     temps = status.get("temperatures") or {}
     state = status.get("state") if status.get("connected") else None
     p: dict = {
@@ -319,12 +365,12 @@ def push_status(status: dict, sequence: int, dual: bool = False) -> str:
         # parse_vt_tray). Bambuddy lists it as id 254, like the printer reports it.
         ids = [t.get("id") for t in status.get("vt_tray") or []]
         if ids:
-            p["vt_tray"] = _external_spool(status, 254 if 254 in ids else ids[0])
-    ams = _ams(status, dual)
+            p["vt_tray"] = _external_spool(status, 254 if 254 in ids else ids[0], slot_ids)
+    ams = _ams(status, dual, slot_ids)
     if ams:
         p["ams"] = ams
     if dual:
-        p.update(dual_fields(status))
+        p.update(dual_fields(status, slot_ids))
     return json.dumps({"print": p})
 
 
