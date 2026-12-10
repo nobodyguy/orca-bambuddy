@@ -10,6 +10,8 @@ Moonraker agent, which does the same translation for Klipper printers.
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 
 from .filament_export import library_filament_id
 from .filament_ids import BAMBU_TO_ORCA
@@ -114,6 +116,53 @@ def is_dual(printer: dict | None, status: dict | None) -> bool:
     return len((status or {}).get("extruder_slots") or {}) >= 2
 
 
+# The table orca_filament_id uses: filament_ids.py, overlaid by OrcaSlicer's own file once
+# load_orca_filament_ids has read it.
+_FILAMENT_IDS: dict[str, str] = dict(BAMBU_TO_ORCA)
+
+
+def orca_filament_ids_paths(python_home: str | None = None) -> list[Path]:
+    """Where resources/printers/bambu_filament_ids.json is, seen from OrcaSlicer's bundled
+    Python. The plugin API does not name resources_dir(), but OrcaSlicer looks for its Python
+    relative to it (PythonInterpreter.cpp, find_bundled_python_home): <exe dir>/python next to
+    <exe dir>/resources on Windows, Contents/MacOS/python beside Contents/Resources on macOS,
+    <root>/lib/python beside <root>/resources on Linux, and <resources>/python as a fallback."""
+    home = Path(sys.prefix if python_home is None else python_home)
+    return [
+        home.parent / "resources",
+        home.parent.parent / "Resources",
+        home.parent.parent / "resources",
+        home.parent,
+    ]
+
+
+def load_orca_filament_ids(python_home: str | None = None) -> int:
+    """Read the running OrcaSlicer's bambu_filament_ids.json over the bundled table, so a newer
+    OrcaSlicer's filaments translate without a plugin update. The bundled table stays the
+    fallback (file missing, moved or unreadable) and fills in ids the file does not list.
+    Returns how many ids the file gave (0 when none was read). Call it on the UI thread:
+    resources_dir() is a read-only allowed root (PluginAuditManager.cpp), but OrcaSlicer
+    2.5.0-beta refuses a first file access off the UI thread."""
+    global _FILAMENT_IDS
+    for resources in orca_filament_ids_paths(python_home):
+        try:
+            with open(resources / "printers" / "bambu_filament_ids.json", encoding="utf-8") as f:
+                entries = json.load(f).get("filaments")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not isinstance(entries, dict):
+            continue
+        found = {
+            str(entry["bambu_id"]): str(orca_id)
+            for orca_id, entry in entries.items()
+            if isinstance(entry, dict) and entry.get("bambu_id")
+        }
+        if found:
+            _FILAMENT_IDS = {**BAMBU_TO_ORCA, **found}
+            return len(found)
+    return 0
+
+
 def orca_filament_id(tray_info_idx) -> str:
     """The OrcaSlicer filament id for the Bambu one a tray reports ("GFSNL02" -> "OFpW4gdi").
 
@@ -121,10 +170,11 @@ def orca_filament_id(tray_info_idx) -> str:
     AMS sync matches presets by that id only (PresetBundle::sync_ams_list); a Bambu id finds
     nothing and the slot falls back to a generic preset. OrcaSlicer's own Bambu agent rewrites
     every id it receives with the same table (BBLPrinterAgent.cpp, bambu_filament_id_map), so
-    a plugin agent has to do it too. Ids the table does not know (custom presets) pass through.
+    a plugin agent has to do it too (see load_orca_filament_ids). Ids the table does not know
+    (custom presets) pass through.
     """
     raw = str(tray_info_idx or "")
-    return BAMBU_TO_ORCA.get(raw, raw)
+    return _FILAMENT_IDS.get(raw, raw)
 
 
 def slot_filament_ids(slot_presets) -> dict[tuple[int, int], tuple[str, str]]:

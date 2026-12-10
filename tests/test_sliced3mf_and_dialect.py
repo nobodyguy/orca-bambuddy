@@ -191,6 +191,29 @@ class DialectTest(unittest.TestCase):
         dual = json.loads(bd.push_status(st, 1, dual=True))["print"]
         self.assertEqual(dual["vir_slot"][1]["tray_info_idx"], "OFgbpcy9")  # 254, the left spool
 
+    def test_filament_ids_read_from_the_running_orcaslicer(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as root:
+            for layout, python in (("windows", "python"), ("linux", "lib/python"), ("macos", "Contents/MacOS/python")):
+                with self.subTest(layout=layout):
+                    resources = Path(root, layout, "Contents/Resources" if layout == "macos" else "resources")
+                    (resources / "printers").mkdir(parents=True)
+                    (resources / "printers" / "bambu_filament_ids.json").write_text(json.dumps({"filaments": {
+                        "OFnewNEW1": {"bambu_id": "GFZ99", "name": "Bambu PLA Future"},
+                        "OFoiVqVM": {"bambu_id": "GFA00", "name": "Bambu PLA Basic"},
+                        "broken": "x",
+                    }}), encoding="utf-8")
+                    try:
+                        self.assertEqual(bd.load_orca_filament_ids(str(Path(root, layout, python))), 2)
+                        self.assertEqual(bd.orca_filament_id("GFZ99"), "OFnewNEW1")  # only in OrcaSlicer's file
+                        self.assertEqual(bd.orca_filament_id("GFSNL02"), "OFpW4gdi")  # only in the bundled table
+                    finally:
+                        bd._FILAMENT_IDS = dict(bd.BAMBU_TO_ORCA)
+            self.assertEqual(bd.load_orca_filament_ids(str(Path(root, "nowhere", "python"))), 0)
+            self.assertEqual(bd.orca_filament_id("GFZ99"), "GFZ99")
+            self.assertEqual(bd.orca_filament_id("GFA00"), "OFoiVqVM")
+
     # GET /printers/1/slot-presets of a P1S (Bambuddy 1.3.2): A1 set with Configure AMS Slot to an
     # imported preset; the K profile "ELEGOO PLA Standard" put its own filament id in the slot.
     SLOT_PRESETS = {

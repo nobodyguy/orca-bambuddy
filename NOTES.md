@@ -92,9 +92,15 @@ Printer agent methods implemented: `get_agent_info`, all nine `set_*_fn` callbac
   `resources/printers/bambu_filament_ids.json` (`BBLPrinterAgent.cpp`, `bambu_filament_id_map`,
   keys `tray_info_idx`, `filament_id`, `filamentId`, `cate`, `fila_id`); a plugin agent's
   messages bypass it. The plugin therefore translates `tray_info_idx` itself
-  (`bambu_dialect.orca_filament_id`) with `filament_ids.py`, generated from that file by
-  `tools/update_filament_ids.py`. The file is identical (100 filaments) in 2.5.0-alpha, 2.5.0-rc
-  and 2.5.3. Ids it does not list, such as custom presets (`P…`), pass through unchanged.
+  (`bambu_dialect.orca_filament_id`). When the agent loads (UI thread), it reads the running
+  OrcaSlicer's file (`load_orca_filament_ids`), so a newer OrcaSlicer's filaments translate
+  without a plugin update. The plugin API does not name `resources_dir()`; the file is found
+  from the bundled Python's home (`sys.prefix`), which OrcaSlicer itself locates relative to
+  `resources_dir()` (`PythonInterpreter.cpp`, `find_bundled_python_home`). `filament_ids.py`,
+  generated from that file by `tools/update_filament_ids.py`, is the fallback when the file
+  cannot be read and fills in ids it lacks. The file is identical (100 filaments) in
+  2.5.0-alpha, 2.5.0-rc and 2.5.3, and equal to `filament_ids.py`. Ids neither lists, such as
+  custom presets (`P…`), pass through unchanged.
 
 ### Filament export
 
@@ -512,7 +518,7 @@ On the wire it is checked by the unit tests only; there was no real proxy to tes
 
 ## Verification log
 
-Automated (`python3 -m unittest discover -s tests`): 173 tests, 6 of them live tests that skip
+Automated (`python3 -m unittest discover -s tests`): 174 tests, 6 of them live tests that skip
 without `BAMBUDDY_TEST_URL`. They cover:
 - the REST client against a scripted HTTP server: headers, every error class including Cloudflare
   redirect, 403 and 413, timeouts, refused connections, multipart streaming, cancel, camera token

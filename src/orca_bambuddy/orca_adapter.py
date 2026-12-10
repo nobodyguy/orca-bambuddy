@@ -384,6 +384,7 @@ class BambuddyAgent(orca.printer_agent.PrinterAgentBase):
     def on_load(self):
         self.service = RUNTIME.attach()
         RUNTIME.agent = self
+        log.info("Filament ids from OrcaSlicer's bambu_filament_ids.json: %d", bd.load_orca_filament_ids())
         adopt_settings_of_other_installation(self)
         RUNTIME.reload_config()
 

@@ -414,7 +414,7 @@ saved API key**.
 ## Development
 
 ```
-python3 -m unittest discover -s tests                       # 173 tests; no OrcaSlicer, no printers
+python3 -m unittest discover -s tests                       # 174 tests; no OrcaSlicer, no printers
 BAMBUDDY_TEST_URL=http://127.0.0.1:8000 BAMBUDDY_TEST_KEY=bb_... \
   python3 -m unittest discover -s tests -p 'test_live*'      # against a real Bambuddy
 python3 tools/build_wheel.py                                # writes dist/*.whl (standard library only)
