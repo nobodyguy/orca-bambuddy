@@ -26,6 +26,7 @@ import webbrowser
 import orca
 
 from . import bambu_dialect as bd
+from . import filament_export
 from . import service as svc
 from . import ui
 from .camera_relay import RELAY_ORIGIN
@@ -319,6 +320,28 @@ def slicer_context() -> dict:
     return ctx
 
 
+def library_filament_candidates() -> list[filament_export.Candidate]:
+    """The system filament presets ticked in OrcaSlicer for the selected printer (UI thread).
+
+    is_visible is the tick of OrcaSlicer's filament selection dialog, is_compatible is
+    relative to the selected printer preset. The values come resolved through "inherits", as
+    the plugin API serializes them (PluginHostPresets.cpp: Preset.config_keys, config_value,
+    config_value_or_none -> ConfigBase::opt_serialize). Present in 2.5.0-alpha to 2.5.3.
+    """
+    filaments = orca.host.preset_bundle().filaments
+    found = []
+    for i in range(filaments.size()):
+        preset = filaments.preset(i)
+        if not (preset.is_system and preset.is_visible and preset.is_compatible):
+            continue
+
+        def read_config(preset=preset):
+            return {key: preset.config_value(key) for key in preset.config_keys()}
+
+        found.append(filament_export.Candidate(preset.name, read_config))
+    return found
+
+
 def choose_action(file_label: str, target_label: str, default: str, cancelled) -> str | None:
     """Ask which action to take, from OrcaSlicer's job thread. None means cancel."""
     done = threading.Event()
@@ -361,6 +384,7 @@ class BambuddyAgent(orca.printer_agent.PrinterAgentBase):
     def on_load(self):
         self.service = RUNTIME.attach()
         RUNTIME.agent = self
+        log.info("Filament ids from OrcaSlicer's bambu_filament_ids.json: %d", bd.load_orca_filament_ids())
         adopt_settings_of_other_installation(self)
         RUNTIME.reload_config()
 
@@ -564,6 +588,10 @@ class BambuddyPage(orca.pages.PagesPluginCapabilityBase):
             s.submit(s.snapshot, int(data["printer_id"]))
         elif kind == "open_bambuddy":
             s.open_bambuddy()
+        elif kind == "export_filaments":
+            s.export_filaments(library_filament_candidates)
+        elif kind == "show_filament_export":
+            s.show_filament_export()
         elif kind == "list_exports":
             s.submit(s.list_exports)
         elif kind == "describe" and data.get("path"):

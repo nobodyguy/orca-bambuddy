@@ -27,6 +27,7 @@ Everything below is in `src/orca_bambuddy/orca_adapter.py`.
 | `get_config` / `save_config` / `get_default_config` / `has_config_ui` / `get_config_ui` | settings, stored on the agent capability; custom HTML form in the Plugins dialog |
 | `orca.host.plugin.storage()` | folder for `state.json` |
 | `orca.host.preset_bundle()` → `current_printer_preset().name`, `full_config_value("print_host")` | remember key and IP hint for matching |
+| `orca.host.preset_bundle().filaments` → `size()`, `preset(i)`; `Preset.name`, `is_system`, `is_visible`, `is_compatible`, `config_keys()`, `config_value(key)` | the filament export (see "Filament export"); all present in 2.5.0-alpha to 2.5.3 (`PluginHostPresets.cpp`) |
 | `orca.host.ui.push_notification(level, text, hyper_text, on_click)` | notifications |
 | `orca.host.ui.create_window(html, ..., style=WINDOW_MODAL, on_submit, on_close)` | the per-send action chooser |
 | `on_load` / `on_unload` | shared runtime with reference counting |
@@ -81,6 +82,79 @@ Printer agent methods implemented: `get_agent_info`, all nine `set_*_fn` callbac
   `{ams_id: 255|254, slot_id: 0}` (unmapped: 255/255). The plugin puts 255/254 into the flat list,
   which is what Bambuddy's queue takes (it rebuilds `ams_mapping2` itself, and uses 254 only on
   two-nozzle printers).
+- AMS sync (the sync button in the filament list) matches each tray's `tray_info_idx` against
+  the `filament_id` of compatible base presets (`PresetBundle::sync_ams_list`). OrcaSlicer's
+  system presets carry ids of their own, even Bambu's and the generic ones (Bambu PLA Basic is
+  `OFoiVqVM`, Generic PLA `OFDSrzZ8`, SUNLU PLA Matte `OFpW4gdi`), while Bambuddy, like the
+  printer, reports Bambu's (`GFA00`, `GFL99`, `GFSNL02`). Untranslated, no slot matches and
+  OrcaSlicer falls back to a generic preset with "The filament may not be compatible with the
+  current machine settings". OrcaSlicer's own Bambu agent rewrites every inbound id with
+  `resources/printers/bambu_filament_ids.json` (`BBLPrinterAgent.cpp`, `bambu_filament_id_map`,
+  keys `tray_info_idx`, `filament_id`, `filamentId`, `cate`, `fila_id`); a plugin agent's
+  messages bypass it. The plugin therefore translates `tray_info_idx` itself
+  (`bambu_dialect.orca_filament_id`). When the agent loads (UI thread), it reads the running
+  OrcaSlicer's file (`load_orca_filament_ids`), so a newer OrcaSlicer's filaments translate
+  without a plugin update. The plugin API does not name `resources_dir()`; the file is found
+  from the bundled Python's home (`sys.prefix`), which OrcaSlicer itself locates relative to
+  `resources_dir()` (`PythonInterpreter.cpp`, `find_bundled_python_home`). `filament_ids.py`,
+  generated from that file by `tools/update_filament_ids.py`, is the fallback when the file
+  cannot be read and fills in ids it lacks. The file is identical (100 filaments) in
+  2.5.0-alpha, 2.5.0-rc and 2.5.3, and equal to `filament_ids.py`. Ids neither lists, such as
+  custom presets (`P…`), pass through unchanged.
+
+### Filament export
+
+Bambuddy's built-in presets are Bambu's catalogue (`_BUILTIN_FILAMENT_NAMES`; on its `dev`
+branch generated from Bambu Studio's profiles, #3850). OrcaSlicer's filament library
+(`resources/profiles/OrcaFilamentLibrary`, 448 filaments in 2.5.3, 352 of them without a Bambu
+id) reaches Bambuddy only as a user's preset. Checked in Bambuddy 1.3.2 and `dev` (1.3.3b1):
+
+- The import (`POST /local-presets/import`, `orca_profiles.import_orca_file`) takes a `.zip` of
+  preset JSONs; `"type"` decides the kind, an existing name is skipped. It resolves `inherits`
+  only from `SoftFever/OrcaSlicer/main/resources/profiles/BBL/<type>/<name>.json`, so a library
+  parent is not found and the preset keeps neither its settings nor its `filament_id`. The route
+  needs `settings:update`, which `auth._APIKEY_DENIED_PERMISSIONS` denies to every API key
+  (request for a key scope: maziggy/bambuddy#3786). Hence a file for the user to import.
+- Assigning a spool with a local preset puts the setting's `filament_id` into the slot unchanged
+  (`slicer_filament_resolver`, local branch; `filament_id_to_setting_id` keeps a non-`GF` id).
+  `OF…` ids pass the guards (`printers.py` configure route: only `PFUS`/`PFCN`, Orca UUIDs and
+  material names are refused). *Configure AMS Slot* writes `GENERIC_IDS[material]` for any local
+  preset (`ConfigureAmsSlotModal.tsx`, `isLocal` branch).
+- A K profile of another filament realigns the slot to the K profile's `filament_id`
+  (`printers.py`, `realigned_to_kprofile`).
+- Configure AMS Slot records the chosen preset per slot (`PUT /printers/{id}/slot-presets/...`,
+  `SlotPresetMapping`: `preset_id` such as `local_14`, `builtin_GFSNL02`, `orca_<uuid>`,
+  `preset_name`, and since #3216 the `tray_info_idx` it sent). Bambuddy's own printer cards trust
+  a row only while the printer reports that id (`amsHelpers.ts`, `slotPresetDescribesTray`,
+  case and `_nn` suffix ignored). The plugin does the same: for a `local_` or `orca_` row named
+  after a library filament (printer part stripped), it reports the library id to OrcaSlicer
+  (`bambu_dialect.slot_filament_ids`, `tray_filament_id`). An external spool's row is AMS 255,
+  slot `tray_id - 254` (`trayIds.ts`, `externalSlotIndex`). Read with the Device tab status when a
+  slot's id changes, otherwise every 30 s; not while the status request fails.
+
+What the plugin can read:
+
+- `Preset::filament_id` is not a config option (no `add("filament_id")` in `PrintConfig.cpp`) and
+  has no binding. Base presets (`instantiation: false`, where `filament_id` lives) are
+  `config_only` and never appended to the collection (`PresetBundle.cpp`), so `find_preset` cannot
+  follow `inherits` either. OrcaSlicer 2.5.3 installs profiles as `.opc` caches (header `ZCRO`,
+  `VendorCacheFile`), in `resources/profiles` and `<data dir>/system` alike: no JSON to read.
+  The plugin therefore ships `filament_library.py`, generated by `tools/update_filament_library.py`
+  from an OrcaSlicer checkout: library filament name without the printer part -> `filament_id`
+  (unique per name; the script stops otherwise).
+- `config_value` returns `ConfigBase::opt_serialize` (`PluginBindingUtils.hpp`,
+  `config_value_or_none`, identical in 2.5.0-alpha and 2.5.3), already resolved through
+  `inherits`. `ConfigBase::save_to_json` writes a vector as a list (`vserialize`) and a
+  `coString` unescaped. The same script writes `CONFIG_KINDS` from `PrintConfig.cpp` (`coString`,
+  `coStrings`, other vectors; `filament_extruder_override_keys` take their extruder option's
+  type) and checks that every list in the library files is a vector option.
+  `filament_export.json_value` undoes `escape_string(s)_cstyle` (`Config.cpp`) and splits other
+  vectors at commas.
+- Writing: `<data dir>` is a global allowed root with write access in every 2.5 release
+  (`PluginAuditManager.cpp`, `add_global_allowed_root(data_dir())`); creating a file elsewhere has
+  no persistent grant (`is_create_delete_category`), so every export to `~/Downloads` would ask.
+  The `.zip` goes to the plugin's storage folder; *Show in folder* opens it with the same
+  opener as the Bambuddy links (one prompt per command line on 2.5.0-beta and later).
 
 ### Device tab connection
 
@@ -356,6 +430,7 @@ so the plugin is not presented as an official product of either.
 | `GET /auth/me` | any valid key | key validity and the permissions it can actually exercise |
 | `GET /printers/` | printers:read (Read Status) | printer list: id, name, model, location, serial, ip, is_active |
 | `GET /printers/{id}/status` | printers:read | state (`gcode_state`), progress, layers, remaining, temperatures, nozzles, AMS, HMS errors |
+| `GET /printers/{id}/slot-presets` | printers:read | the preset each slot was configured with (`preset_id`, `preset_name`, `tray_info_idx` sent); optional, see "Filament export" |
 | `POST /printers/camera/stream-token` | camera:view (Read Status) | 60-minute token for snapshots and the stream |
 | `GET /printers/{id}/camera/snapshot?token=` | stream token | JPEG frame |
 | `GET /printers/{id}/camera/stream?token=&fps=` | stream token | MJPEG stream for the Device tab camera (through the local relay) |
@@ -443,7 +518,7 @@ On the wire it is checked by the unit tests only; there was no real proxy to tes
 
 ## Verification log
 
-Automated (`python3 -m unittest discover -s tests`): 152 tests, 5 of them live tests that skip
+Automated (`python3 -m unittest discover -s tests`): 174 tests, 6 of them live tests that skip
 without `BAMBUDDY_TEST_URL`. They cover:
 - the REST client against a scripted HTTP server: headers, every error class including Cloudflare
   redirect, 403 and 413, timeouts, refused connections, multipart streaming, cancel, camera token
@@ -589,3 +664,29 @@ External spool (2026-11-02), reported by the user on the same P1S (grey PLA on t
 shown as "?"). Fixed by `vt_tray`. Checked in the 2.5.0-rc AppImage against the scripted Bambuddy
 (grey PLA, id 254): Ext shows PLA in grey while A3 feeds; with `tray_now` 254 the path runs from
 Ext to the extruder in grey. On the user's P1S afterwards: Ext shows the grey PLA.
+
+AMS sync to generic presets (2026-12-10), reported on OrcaSlicer 2.5.3: slots set to SUNLU PLA
+Matte in Bambuddy synced as Generic PLA, with "The filament may not be compatible with the current
+machine settings" for A1, A2, A4 and Ext. Cause: untranslated Bambu filament ids (see "How
+OrcaSlicer drives an agent"). Fixed by translating `tray_info_idx`; covered by
+`test_filament_ids_translated_to_orca`. Not yet checked in the GUI.
+
+Filament export (2026-12-10), unit tests only (`test_filament_export.py`): choice of one preset
+per filament (`@System` preferred, Bambuddy's built-ins and unknown names left out), the flat
+preset and the `.zip`, the service reply, and the adapter's filter on `is_system`,
+`is_visible` and `is_compatible`. Every value of the 1,063 selectable presets of
+OrcaFilamentLibrary 02.04.00.26 (81,638 values), serialized as `Config.cpp` does and decoded by
+`filament_export.json_value`, came back unchanged. Not yet checked in the GUI or with a real
+Bambuddy import.
+
+Filament export in the GUI (2026-12-10), OrcaSlicer 2.5.3, Bambuddy 1.3.2, P1S: the export and the
+import worked (31 Elegoo presets in Bambuddy). A1 set with Configure AMS Slot to the imported
+*Elegoo PLA* synced as Generic PLA: the slot held `P9db034c`, the filament id of the K profile
+*ELEGOO PLA Standard* the dialog picked (Configure gives a local preset a generic id, the K profile
+then realigned it). The slot preset row still named `local_14` *Elegoo PLA* with that id. Fixed by
+reporting the library id of such rows (`test_slots_configured_with_library_presets`,
+`test_device_tab_reports_library_ids_of_configured_slots`); run against that printer's live status
+and slot presets, A1 reports `OFvgE0Zh` (Elegoo PLA) and the other slots are unchanged. With the fix
+installed, Sync filaments selected *Elegoo PLA @System* for A1 (Elegoo exists only in
+OrcaFilamentLibrary; the SUNLU slots select BBL's own copies, *SUNLU PLA Matte @BBL X1C*,
+whose `compatible_printers` include the P1S).

@@ -173,11 +173,96 @@ class DialectTest(unittest.TestCase):
         self.assertEqual(p["hw_switch_state"], 1)
         self.assertNotIn("vt_tray", p)  # Bambuddy listed none
 
+    def test_filament_ids_translated_to_orca(self):
+        # Bambuddy writes Bambu's ids into the slot; OrcaSlicer's presets carry their own
+        # (resources/printers/bambu_filament_ids.json), so AMS sync only matches translated ids.
+        self.assertEqual(bd.orca_filament_id("GFSNL02"), "OFpW4gdi")  # SUNLU PLA Matte
+        self.assertEqual(bd.orca_filament_id("GFA00"), "OFoiVqVM")  # Bambu PLA Basic
+        self.assertEqual(bd.orca_filament_id("GFU99"), "OFgbpcy9")  # Generic TPU
+        self.assertEqual(bd.orca_filament_id("Pbd31b30"), "Pbd31b30")  # custom preset: unchanged
+        self.assertEqual(bd.orca_filament_id(None), "")
+        st = {"connected": True, "state": "IDLE", "tray_now": 255,
+              "ams": [{"id": 0, "tray": [{"id": 0, "tray_type": "PLA", "tray_info_idx": "GFSNL02"},
+                                         {"id": 1, "tray_type": "PLA", "tray_info_idx": "P1a2b3c4"}]}],
+              "vt_tray": [{"id": 254, "tray_type": "TPU", "tray_info_idx": "GFU99"}]}
+        p = json.loads(bd.push_status(st, 1))["print"]
+        self.assertEqual([t["tray_info_idx"] for t in p["ams"]["ams"][0]["tray"]], ["OFpW4gdi", "P1a2b3c4"])
+        self.assertEqual(p["vt_tray"]["tray_info_idx"], "OFgbpcy9")
+        dual = json.loads(bd.push_status(st, 1, dual=True))["print"]
+        self.assertEqual(dual["vir_slot"][1]["tray_info_idx"], "OFgbpcy9")  # 254, the left spool
+
+    def test_filament_ids_read_from_the_running_orcaslicer(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as root:
+            for layout, python in (("windows", "python"), ("linux", "lib/python"), ("macos", "Contents/MacOS/python")):
+                with self.subTest(layout=layout):
+                    resources = Path(root, layout, "Contents/Resources" if layout == "macos" else "resources")
+                    (resources / "printers").mkdir(parents=True)
+                    (resources / "printers" / "bambu_filament_ids.json").write_text(json.dumps({"filaments": {
+                        "OFnewNEW1": {"bambu_id": "GFZ99", "name": "Bambu PLA Future"},
+                        "OFoiVqVM": {"bambu_id": "GFA00", "name": "Bambu PLA Basic"},
+                        "broken": "x",
+                    }}), encoding="utf-8")
+                    try:
+                        self.assertEqual(bd.load_orca_filament_ids(str(Path(root, layout, python))), 2)
+                        self.assertEqual(bd.orca_filament_id("GFZ99"), "OFnewNEW1")  # only in OrcaSlicer's file
+                        self.assertEqual(bd.orca_filament_id("GFSNL02"), "OFpW4gdi")  # only in the bundled table
+                    finally:
+                        bd._FILAMENT_IDS = dict(bd.BAMBU_TO_ORCA)
+            self.assertEqual(bd.load_orca_filament_ids(str(Path(root, "nowhere", "python"))), 0)
+            self.assertEqual(bd.orca_filament_id("GFZ99"), "GFZ99")
+            self.assertEqual(bd.orca_filament_id("GFA00"), "OFoiVqVM")
+
+    # GET /printers/1/slot-presets of a P1S (Bambuddy 1.3.2): A1 set with Configure AMS Slot to an
+    # imported preset; the K profile "ELEGOO PLA Standard" put its own filament id in the slot.
+    SLOT_PRESETS = {
+        "0": {"ams_id": 0, "tray_id": 0, "preset_id": "local_14", "preset_name": "Elegoo PLA", "tray_info_idx": "P9db034c"},
+        "1": {"ams_id": 0, "tray_id": 1, "preset_id": "builtin_GFSNL02", "preset_name": "SUNLU PLA Matte", "tray_info_idx": "GFSNL02"},
+        "2": {"ams_id": 0, "tray_id": 2, "preset_id": "orca_8a0dceef", "preset_name": "Elegoo PLA Basic @P1S", "tray_info_idx": "GFL99"},
+        "3": {"ams_id": 0, "tray_id": 3, "preset_id": "local_15", "preset_name": "Elegoo PLA Basic", "tray_info_idx": "GFL99"},
+        "1020": {"ams_id": 255, "tray_id": 0, "preset_id": "local_30", "preset_name": "Elegoo TPU 95A", "tray_info_idx": "GFU99"},
+    }
+
+    def test_slots_configured_with_library_presets(self):
+        st = {"connected": True, "state": "IDLE",
+              "ams": [{"id": 0, "tray": [{"id": 0, "tray_type": "PLA", "tray_info_idx": "P9db034c"},
+                                         {"id": 1, "tray_type": "PLA", "tray_info_idx": "GFSNL02"},
+                                         {"id": 2, "tray_type": "PLA", "tray_info_idx": "gfl99"},
+                                         {"id": 3, "tray_type": "PLA", "tray_info_idx": "GFA00"}]}],
+              "vt_tray": [{"id": 254, "tray_type": "TPU", "tray_info_idx": "GFU99"}]}
+        p = json.loads(bd.push_status(st, 1, slot_presets=self.SLOT_PRESETS))["print"]
+        self.assertEqual([t["tray_info_idx"] for t in p["ams"]["ams"][0]["tray"]], [
+            "OFvgE0Zh",  # Elegoo PLA, although the K profile's id is in the slot
+            "OFpW4gdi",  # built-in: translated as before
+            "OFm06H6V",  # Orca Cloud copy of Elegoo PLA Basic (case of the id ignored, as Bambuddy does)
+            "OFoiVqVM",  # the slot now reports another filament: the row is stale
+        ])
+        self.assertEqual(p["vt_tray"]["tray_info_idx"], bd.library_filament_id("Elegoo TPU 95A"))  # AMS 255 slot 0
+        dual = json.loads(bd.push_status(st, 1, dual=True, slot_presets=self.SLOT_PRESETS))["print"]
+        self.assertEqual(dual["vir_slot"][1]["tray_info_idx"], bd.library_filament_id("Elegoo TPU 95A"))  # 254: AMS 255 slot 0
+        self.assertEqual(dual["vir_slot"][0], {"id": "255"})
+
+    def test_slot_presets_that_do_not_qualify(self):
+        st = {"connected": True, "ams": [{"id": 0, "tray": [{"id": 0, "tray_type": "PLA", "tray_info_idx": "GFL99"}]}]}
+        for row in (
+            {"preset_id": "local_3", "preset_name": "My own PLA", "tray_info_idx": "GFL99"},  # not a library name
+            {"preset_id": "local_15", "preset_name": "Elegoo PLA Basic", "tray_info_idx": None},  # sent id not recorded
+            {"preset_id": "PFUS1234", "preset_name": "Elegoo PLA Basic", "tray_info_idx": "GFL99"},  # Bambu Cloud preset
+        ):
+            with self.subTest(row=row):
+                rows = {"0": {"ams_id": 0, "tray_id": 0, **row}}
+                p = json.loads(bd.push_status(st, 1, slot_presets=rows))["print"]
+                self.assertEqual(p["ams"]["ams"][0]["tray"][0]["tray_info_idx"], "OFDSrzZ8")  # Generic PLA
+        for junk in (None, [], {"0": "x"}, {"0": {"ams_id": None, "tray_id": 0, "preset_id": "local_1",
+                                                    "preset_name": "Elegoo PLA", "tray_info_idx": "GFL99"}}):
+            json.loads(bd.push_status(st, 1, slot_presets=junk))
+
     def test_single_hotend_external_spool(self):
         st = {"connected": True, "state": "IDLE", "vt_tray": [
             {"id": 254, "tray_type": "PLA", "tray_color": "8e9089ff", "tray_info_idx": "GFL99", "nozzle_temp_min": 190, "nozzle_temp_max": 230}]}
         p = json.loads(bd.push_status(st, 1))["print"]
-        self.assertEqual(p["vt_tray"], {"id": "254", "tray_type": "PLA", "tray_color": "8E9089FF", "tray_info_idx": "GFL99",
+        self.assertEqual(p["vt_tray"], {"id": "254", "tray_type": "PLA", "tray_color": "8E9089FF", "tray_info_idx": "OFDSrzZ8",
                                         "tray_sub_brands": "", "nozzle_temp_min": "190", "nozzle_temp_max": "230"})
         self.assertNotIn("vir_slot", p)
         p = json.loads(bd.push_status({"connected": True, "vt_tray": [{"id": 254, "tray_type": ""}]}, 1))["print"]

@@ -241,7 +241,9 @@ OrcaSlicer cannot see its AMS, so Bambuddy maps the filaments when it starts the
 - **Device tab**: the selected Bambuddy printer, live (state, progress, layer, remaining time,
   temperatures, AMS, external spool and the slot in use), refreshed every 3 seconds. Two-nozzle
   printers (H2D, H2D Pro, H2C) show both nozzles, the active one, and which AMS feeds which
-  nozzle, and OrcaSlicer's print dialog maps filaments per nozzle. When Bambuddy does not answer,
+  nozzle, and OrcaSlicer's print dialog maps filaments per nozzle. The sync button of the
+  filament list picks the matching OrcaSlicer presets for the spools set in Bambuddy (for
+  example SUNLU PLA Matte), as with a directly connected Bambu printer. When Bambuddy does not answer,
   the tab keeps the last known status for 30 seconds, then shows the printer offline and the
   plugin tells you why; it recovers by itself.
 - **Camera in the Device tab**: press play under the camera view. The picture is Bambuddy's live
@@ -256,6 +258,59 @@ OrcaSlicer cannot see its AMS, so Bambuddy maps the filaments when it starts the
 - **Notifications** after a send: *queued* (or *waiting for a manual start*), *started printing*,
   *first layer finished*, and errors (failed or cancelled job, printer HMS errors). The plugin
   follows each job for up to 24 hours while OrcaSlicer is open.
+
+## Filament presets: keep Bambuddy and OrcaSlicer in sync
+
+OrcaSlicer's **Sync filaments** (the sync button of the filament list) picks a preset for each
+AMS slot by the slot's filament id. The id comes from the preset the slot is set to in Bambuddy.
+When OrcaSlicer has no preset with that id, the slot comes in as a Generic filament.
+
+| Slot set in Bambuddy to | OrcaSlicer selects |
+|---|---|
+| A built-in preset (Bambu's catalogue: Bambu, Generic, SUNLU, PolyTerra, PolyLite, eSUN PLA+, Overture and others) | the matching system preset |
+| A filament of OrcaSlicer's library (Elegoo, FilAr, COEX, addnorth and others) exported by the plugin and imported in Bambuddy | that library preset |
+| An OrcaCloud copy of a library filament ("Save as", e.g. *Elegoo PLA Basic @P1S*), set with *Configure AMS Slot* | the library preset it was copied from |
+| A preset of your own made in OrcaSlicer as a **new** filament and synced through OrcaCloud | that preset |
+| A Bambu Studio preset from Bambu Cloud | that preset, once you import it into OrcaSlicer (*File > Import > Import Configs*) |
+
+Bambuddy does not always put the preset's own id into the slot. *Configure AMS Slot* gives an
+imported preset, or an OrcaCloud copy made with "Save as", a generic id, and a K profile
+calibrated with another filament replaces the slot's id with that filament's (the printer stores
+calibrations by filament). For a slot set to a library filament with *Configure AMS Slot*, the
+plugin reads which preset Bambuddy recorded for the slot and reports that filament to OrcaSlicer
+instead, as long as the printer still reports the id Bambuddy sent with it. The printer keeps its
+id and K profile.
+
+These still come in as Generic:
+
+- **A "Save as" copy whose name is not a library filament plus the printer part.** OrcaSlicer
+  never selects a preset that inherits from another. Use the library filament itself (export
+  below), or create a new filament.
+- **A built-in or Bambu Cloud preset with a K profile of another filament**: OrcaSlicer selects
+  the K profile's filament, or Generic when it has no preset for it. Pick a K profile of the same
+  filament, or none.
+
+### Export the filaments you use to Bambuddy
+
+1. In OrcaSlicer, select the printer preset of your Bambuddy printer and tick the filaments you
+   use in OrcaSlicer's filament selection.
+2. In the **Bambuddy** tab open **Filaments for Bambuddy** and press **Export ticked filaments**.
+   The plugin writes `bambuddy-filaments.zip` to its storage folder (see
+   [Where settings and secrets are stored](#where-settings-and-secrets-are-stored)); **Show in
+   folder** opens it.
+3. In Bambuddy, open **Profiles > Local > Import** and choose that file.
+4. Set the AMS slots to these presets with *Configure AMS Slot*, or give your spools these presets
+   and assign the spools to the slots.
+
+The file holds one preset per filament: the printer-independent version (`@System`) where
+OrcaSlicer has one, named without the printer part (*Elegoo PLA Basic*), with all settings
+resolved and the filament id of OrcaSlicer's library. Filaments Bambuddy already has built in are
+left out. A filament this plugin version does not know (OrcaSlicer added it later) is listed as
+not exported. Bambuddy skips names it already has, so after ticking more filaments, export and
+import again; to replace a preset, delete it in Bambuddy first.
+
+The import needs a Bambuddy login with the *Settings* permission. Bambuddy does not let API keys
+change presets, which is why the plugin writes a file instead of uploading it.
 
 ## Without printer agents: Send a sliced file
 
@@ -314,6 +369,7 @@ OrcaSlicer's data directory (`<data dir>`) is `%APPDATA%\OrcaSlicer` on Windows,
 | The access code you typed per printer | OrcaSlicer's own `OrcaSlicer.conf` |
 | Permissions granted to the plugin | `<data dir>/orca_plugins/<plugin folder>/.install_state.json` |
 | A copy of the Bambuddy URL and export folder, for the permission request at load (fallback) | `<data dir>/orca_plugins/plugin_data/<plugin key>/state.json` |
+| Filaments exported for Bambuddy | `<data dir>/orca_plugins/plugin_data/<plugin key>/bambuddy-filaments.zip` |
 
 OrcaSlicer 2.5 offers plugins no encrypted secret store. Anyone who can read your OrcaSlicer data
 directory can read the API key, so give the key only the three permissions above. The settings
@@ -340,6 +396,9 @@ saved API key**.
 - **"Print all plates"** from OrcaSlicer's dialog should queue one item per plate, but it was not
   tested.
 - **H2C nozzle rack**: an H2C shows as a printer with two nozzles; the rack is not shown.
+- **Filament export**: the plugin knows the filament ids of OrcaSlicer's library as of the version
+  it was built from (OrcaSlicer's plugin API does not expose them, and OrcaSlicer 2.5.3 installs
+  its profiles packed). Filaments added to the library later are listed as not exported.
 
 ## Phase 2 roadmap
 
@@ -355,10 +414,12 @@ saved API key**.
 ## Development
 
 ```
-python3 -m unittest discover -s tests                       # 99 tests; no OrcaSlicer, no printers
+python3 -m unittest discover -s tests                       # 174 tests; no OrcaSlicer, no printers
 BAMBUDDY_TEST_URL=http://127.0.0.1:8000 BAMBUDDY_TEST_KEY=bb_... \
   python3 -m unittest discover -s tests -p 'test_live*'      # against a real Bambuddy
 python3 tools/build_wheel.py                                # writes dist/*.whl (standard library only)
+python3 tools/update_filament_ids.py v2.5.3                 # regenerate filament_ids.py
+python3 tools/update_filament_library.py <OrcaSlicer checkout>  # regenerate filament_library.py
 ```
 
 CI: `.github/workflows/build.yml` runs the unit tests on Python 3.10 to 3.13 and builds the

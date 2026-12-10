@@ -246,6 +246,44 @@ class AgentTest(ServiceTestBase):
         self.assertEqual(self.pushes()[-1]["gcode_state"], "RUNNING")
         self.assertEqual(self.host.notes[-1][0], "info")
 
+    def test_device_tab_reports_library_ids_of_configured_slots(self):
+        status = {"id": 1, "connected": True, "state": "IDLE",
+                  "ams": [{"id": 0, "tray": [{"id": 0, "tray_type": "PLA", "tray_info_idx": "P9db034c"}]}]}
+        self.server.route("GET", "/api/v1/printers/1/status", body=status)
+        self.server.route("GET", "/api/v1/printers/1/slot-presets", body={"0": {
+            "ams_id": 0, "tray_id": 0, "preset_id": "local_14", "preset_name": "Elegoo PLA", "tray_info_idx": "P9db034c"}})
+        self.service.agent_announce()
+        self.service.agent.connected = "bambuddy-00M01"
+
+        def reads():
+            return sum(1 for r in self.server.requests if r["path"].endswith("/slot-presets"))
+
+        self.service.agent_push_status()
+        self.service.agent_push_status()
+        self.assertEqual([p["ams"]["ams"][0]["tray"][0]["tray_info_idx"] for p in self.pushes()], ["OFvgE0Zh"] * 2)
+        self.assertEqual(reads(), 1)  # cached while the slot ids stay the same
+        status["ams"][0]["tray"][0]["tray_info_idx"] = "GFA00"  # the slot was configured again
+        self.service.agent_push_status()
+        self.assertEqual(reads(), 2)
+        self.assertEqual(self.pushes()[-1]["ams"]["ams"][0]["tray"][0]["tray_info_idx"], "OFoiVqVM")
+        with mock.patch.object(svc, "SLOT_PRESETS_TTL_S", 0):
+            self.service.agent_push_status()
+        self.assertEqual(reads(), 3)
+        self.server.route("GET", "/api/v1/printers/1/status", status=502, body={"detail": "Bad gateway"})
+        self.service.agent_push_status()  # last known status, no slot preset request
+        self.assertEqual(reads(), 3)
+
+    def test_slot_presets_are_optional(self):
+        status = {"id": 1, "connected": True, "state": "IDLE",
+                  "ams": [{"id": 0, "tray": [{"id": 0, "tray_type": "PLA", "tray_info_idx": "GFSNL02"}]}]}
+        self.server.route("GET", "/api/v1/printers/1/status", body=status)
+        self.server.route("GET", "/api/v1/printers/1/slot-presets", status=403, body={"detail": "Forbidden"})
+        self.service.agent_announce()
+        self.service.agent.connected = "bambuddy-00M01"
+        self.service.agent_push_status()
+        self.assertEqual(self.pushes()[-1]["ams"]["ams"][0]["tray"][0]["tray_info_idx"], "OFpW4gdi")
+        self.assertEqual(self.host.notes, [])
+
     def test_status_without_any_answer_is_offline(self):
         self.service.agent_announce()
         self.server.route("GET", "/api/v1/printers/1/status", status=502, body={"detail": "Bad gateway"})

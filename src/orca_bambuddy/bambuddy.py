@@ -418,6 +418,10 @@ class BambuddyClient:
     def printer_status(self, printer_id: int, timeout: float | None = None) -> dict:
         return self._json("GET", f"/printers/{int(printer_id)}/status", timeout=timeout)
 
+    def slot_presets(self, printer_id: int, timeout: float | None = None) -> dict:
+        """The preset each slot was configured with in Bambuddy, keyed "ams_id * 4 + tray_id"."""
+        return self._json("GET", f"/printers/{int(printer_id)}/slot-presets", timeout=timeout)
+
     def _stream_token(self) -> str:
         """The token the camera routes take instead of the API key."""
         token = self._camera_token
