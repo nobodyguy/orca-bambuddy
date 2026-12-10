@@ -81,6 +81,19 @@ Printer agent methods implemented: `get_agent_info`, all nine `set_*_fn` callbac
   `{ams_id: 255|254, slot_id: 0}` (unmapped: 255/255). The plugin puts 255/254 into the flat list,
   which is what Bambuddy's queue takes (it rebuilds `ams_mapping2` itself, and uses 254 only on
   two-nozzle printers).
+- AMS sync (the sync button in the filament list) matches each tray's `tray_info_idx` against
+  the `filament_id` of compatible base presets (`PresetBundle::sync_ams_list`). OrcaSlicer's
+  system presets carry ids of their own, even Bambu's and the generic ones (Bambu PLA Basic is
+  `OFoiVqVM`, Generic PLA `OFDSrzZ8`, SUNLU PLA Matte `OFpW4gdi`), while Bambuddy, like the
+  printer, reports Bambu's (`GFA00`, `GFL99`, `GFSNL02`). Untranslated, no slot matches and
+  OrcaSlicer falls back to a generic preset with "The filament may not be compatible with the
+  current machine settings". OrcaSlicer's own Bambu agent rewrites every inbound id with
+  `resources/printers/bambu_filament_ids.json` (`BBLPrinterAgent.cpp`, `bambu_filament_id_map`,
+  keys `tray_info_idx`, `filament_id`, `filamentId`, `cate`, `fila_id`); a plugin agent's
+  messages bypass it. The plugin therefore translates `tray_info_idx` itself
+  (`bambu_dialect.orca_filament_id`) with `filament_ids.py`, generated from that file by
+  `tools/update_filament_ids.py`. The file is identical (100 filaments) in 2.5.0-alpha, 2.5.0-rc
+  and 2.5.3. Ids it does not list, such as custom presets (`P…`), pass through unchanged.
 
 ### Device tab connection
 
@@ -443,7 +456,7 @@ On the wire it is checked by the unit tests only; there was no real proxy to tes
 
 ## Verification log
 
-Automated (`python3 -m unittest discover -s tests`): 152 tests, 5 of them live tests that skip
+Automated (`python3 -m unittest discover -s tests`): 155 tests, 6 of them live tests that skip
 without `BAMBUDDY_TEST_URL`. They cover:
 - the REST client against a scripted HTTP server: headers, every error class including Cloudflare
   redirect, 403 and 413, timeouts, refused connections, multipart streaming, cancel, camera token
@@ -589,3 +602,9 @@ External spool (2026-11-02), reported by the user on the same P1S (grey PLA on t
 shown as "?"). Fixed by `vt_tray`. Checked in the 2.5.0-rc AppImage against the scripted Bambuddy
 (grey PLA, id 254): Ext shows PLA in grey while A3 feeds; with `tray_now` 254 the path runs from
 Ext to the extruder in grey. On the user's P1S afterwards: Ext shows the grey PLA.
+
+AMS sync to generic presets (2026-12-10), reported on OrcaSlicer 2.5.3: slots set to SUNLU PLA
+Matte in Bambuddy synced as Generic PLA, with "The filament may not be compatible with the current
+machine settings" for A1, A2, A4 and Ext. Cause: untranslated Bambu filament ids (see "How
+OrcaSlicer drives an agent"). Fixed by translating `tray_info_idx`; covered by
+`test_filament_ids_translated_to_orca`. Not yet checked in the GUI.

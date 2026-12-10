@@ -173,11 +173,29 @@ class DialectTest(unittest.TestCase):
         self.assertEqual(p["hw_switch_state"], 1)
         self.assertNotIn("vt_tray", p)  # Bambuddy listed none
 
+    def test_filament_ids_translated_to_orca(self):
+        # Bambuddy writes Bambu's ids into the slot; OrcaSlicer's presets carry their own
+        # (resources/printers/bambu_filament_ids.json), so AMS sync only matches translated ids.
+        self.assertEqual(bd.orca_filament_id("GFSNL02"), "OFpW4gdi")  # SUNLU PLA Matte
+        self.assertEqual(bd.orca_filament_id("GFA00"), "OFoiVqVM")  # Bambu PLA Basic
+        self.assertEqual(bd.orca_filament_id("GFU99"), "OFgbpcy9")  # Generic TPU
+        self.assertEqual(bd.orca_filament_id("Pbd31b30"), "Pbd31b30")  # custom preset: unchanged
+        self.assertEqual(bd.orca_filament_id(None), "")
+        st = {"connected": True, "state": "IDLE", "tray_now": 255,
+              "ams": [{"id": 0, "tray": [{"id": 0, "tray_type": "PLA", "tray_info_idx": "GFSNL02"},
+                                         {"id": 1, "tray_type": "PLA", "tray_info_idx": "P1a2b3c4"}]}],
+              "vt_tray": [{"id": 254, "tray_type": "TPU", "tray_info_idx": "GFU99"}]}
+        p = json.loads(bd.push_status(st, 1))["print"]
+        self.assertEqual([t["tray_info_idx"] for t in p["ams"]["ams"][0]["tray"]], ["OFpW4gdi", "P1a2b3c4"])
+        self.assertEqual(p["vt_tray"]["tray_info_idx"], "OFgbpcy9")
+        dual = json.loads(bd.push_status(st, 1, dual=True))["print"]
+        self.assertEqual(dual["vir_slot"][1]["tray_info_idx"], "OFgbpcy9")  # 254, the left spool
+
     def test_single_hotend_external_spool(self):
         st = {"connected": True, "state": "IDLE", "vt_tray": [
             {"id": 254, "tray_type": "PLA", "tray_color": "8e9089ff", "tray_info_idx": "GFL99", "nozzle_temp_min": 190, "nozzle_temp_max": 230}]}
         p = json.loads(bd.push_status(st, 1))["print"]
-        self.assertEqual(p["vt_tray"], {"id": "254", "tray_type": "PLA", "tray_color": "8E9089FF", "tray_info_idx": "GFL99",
+        self.assertEqual(p["vt_tray"], {"id": "254", "tray_type": "PLA", "tray_color": "8E9089FF", "tray_info_idx": "OFDSrzZ8",
                                         "tray_sub_brands": "", "nozzle_temp_min": "190", "nozzle_temp_max": "230"})
         self.assertNotIn("vir_slot", p)
         p = json.loads(bd.push_status({"connected": True, "vt_tray": [{"id": 254, "tray_type": ""}]}, 1))["print"]

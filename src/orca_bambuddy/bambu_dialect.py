@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 
+from .filament_ids import BAMBU_TO_ORCA
 from .matching import normalize_model
 
 AGENT_ID = "bambuddy"
@@ -112,6 +113,19 @@ def is_dual(printer: dict | None, status: dict | None) -> bool:
     return len((status or {}).get("extruder_slots") or {}) >= 2
 
 
+def orca_filament_id(tray_info_idx) -> str:
+    """The OrcaSlicer filament id for the Bambu one a tray reports ("GFSNL02" -> "OFpW4gdi").
+
+    OrcaSlicer's system presets carry ids of their own, even Bambu's and the generic ones, and
+    AMS sync matches presets by that id only (PresetBundle::sync_ams_list); a Bambu id finds
+    nothing and the slot falls back to a generic preset. OrcaSlicer's own Bambu agent rewrites
+    every id it receives with the same table (BBLPrinterAgent.cpp, bambu_filament_id_map), so
+    a plugin agent has to do it too. Ids the table does not know (custom presets) pass through.
+    """
+    raw = str(tray_info_idx or "")
+    return BAMBU_TO_ORCA.get(raw, raw)
+
+
 # OrcaSlicer's AMS type ids (DevFilaSystem.cpp): 1 AMS, 3 AMS 2 Pro (n3f), 4 AMS HT (n3s).
 AMS_TYPES = {"ams": 1, "n3f": 3, "n3s": 4}
 
@@ -144,7 +158,7 @@ def _ams(status: dict, dual: bool = False) -> dict | None:
                     {
                         "tray_type": tray.get("tray_type") or "",
                         "tray_color": (tray.get("tray_color") or "FFFFFFFF").upper(),
-                        "tray_info_idx": tray.get("tray_info_idx") or "",
+                        "tray_info_idx": orca_filament_id(tray.get("tray_info_idx")),
                         "tray_sub_brands": tray.get("tray_sub_brands") or "",
                         "tray_id_name": tray.get("tray_id_name") or "",
                         "remain": int(tray.get("remain") or 0),
@@ -225,7 +239,7 @@ def _external_spool(status: dict, tray_id: int) -> dict:
             {
                 "tray_type": tray.get("tray_type") or "",
                 "tray_color": (tray.get("tray_color") or "FFFFFFFF").upper(),
-                "tray_info_idx": tray.get("tray_info_idx") or "",
+                "tray_info_idx": orca_filament_id(tray.get("tray_info_idx")),
                 "tray_sub_brands": tray.get("tray_sub_brands") or "",
                 "nozzle_temp_min": str(tray.get("nozzle_temp_min") or ""),
                 "nozzle_temp_max": str(tray.get("nozzle_temp_max") or ""),
