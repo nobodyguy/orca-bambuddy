@@ -9,8 +9,10 @@ server, and watch your printers without leaving the slicer.
   - **Add to queue**: the job waits in Bambuddy until you press Start there.
   - **Store only**: the file goes into the Bambuddy library.
 - **Your Bambuddy printers in OrcaSlicer**: they appear in the Device tab and the print dialog,
-  with live state, temperatures, progress, layers, AMS slots and the live camera. OrcaSlicer maps
-  filaments to AMS slots and warns when the plate was sliced for a different printer model.
+  with live state, temperatures, progress, layers, AMS slots and the live camera; temperatures,
+  the Lamp switch and the print speed can be set there, and the X/Y/Z move and home buttons work.
+  OrcaSlicer maps filaments to AMS slots and warns when the plate was sliced for a different
+  printer model.
 - **A Bambuddy tab**: every printer at a glance (online/offline, state, job, progress, layer,
   remaining time, errors), a camera snapshot, a connection test, settings, and the sends of this
   session.
@@ -107,9 +109,11 @@ and tick only:
 | **Read Status** | list printers, show their status, follow queued jobs, the camera |
 | **Manage Queue** | Print now and Add to queue |
 | **Manage Library** | upload the sliced file |
+| **Control Printer** (optional) | set temperatures, the light and the print speed, and move and home the print head from the Device tab |
 
-Leave everything else, including **Control Printer**, unticked. You can also limit the key to
-some printers. Copy the key: Bambuddy shows it only once.
+Leave everything else unticked. Without **Control Printer** everything works except these Device
+tab controls. You can also limit the key to some printers. Copy the key: Bambuddy shows it only
+once.
 
 If authentication is turned off in Bambuddy, the plugin works without a key. Test connection
 will point this out.
@@ -239,11 +243,11 @@ OrcaSlicer cannot see its AMS, so Bambuddy maps the filaments when it starts the
 ## Watch your printers
 
 - **Device tab**: the selected Bambuddy printer, live (state, progress, layer, remaining time,
-  temperatures, AMS, external spool and the slot in use), refreshed every 3 seconds. Two-nozzle
-  printers (H2D, H2D Pro, H2C) show both nozzles, the active one, and which AMS feeds which
-  nozzle, and OrcaSlicer's print dialog maps filaments per nozzle. When Bambuddy does not answer,
-  the tab keeps the last known status for 30 seconds, then shows the printer offline and the
-  plugin tells you why; it recovers by itself.
+  temperatures, AMS with humidity, external spool and the slot in use), refreshed every 3
+  seconds. Two-nozzle printers (H2D, H2D Pro, H2C) show both nozzles, the active one, and which
+  AMS feeds which nozzle, and OrcaSlicer's print dialog maps filaments per nozzle. When Bambuddy
+  does not answer, the tab keeps the last known status for 30 seconds, then shows the printer
+  offline and the plugin tells you why; it recovers by itself.
 - **Camera in the Device tab**: press play under the camera view. The picture is Bambuddy's live
   camera stream (10 frames per second), so it works wherever Bambuddy is reachable, including
   behind Cloudflare Access or a proxy. OrcaSlicer plays it with its own video player, which
@@ -251,6 +255,26 @@ OrcaSlicer cannot see its AMS, so Bambuddy maps the filaments when it starts the
   (`http://127.0.0.1:<random port>/...`, reachable only from this computer) and forwards the
   stream from Bambuddy. When the camera fails, OrcaSlicer shows *Video Stopped* and the plugin
   posts one notification with the reason. Stopping the video ends the stream in Bambuddy too.
+- **Lamp in the Device tab**: the switch turns the printer's chamber light on and off through
+  Bambuddy (both lights on an H2D), and shows whether it is on, also when it was switched at the
+  printer or in Bambuddy. It needs **Control Printer** on the API key; a failure is reported in a
+  notification.
+- **Temperatures in the Device tab**: type a target into the nozzle, bed or chamber field and
+  press Enter; 0 turns the heater off. Two-nozzle printers have a field per nozzle. The chamber
+  field is editable only for printers with a chamber heater (OrcaSlicer decides that from the
+  printer profile). Bambuddy limits the nozzle to 320 °C, the bed to 140 °C and the chamber to
+  65 °C. It needs **Control Printer**; a failure is reported in a notification.
+- **Print speed in the Device tab**: the speed button shows the current level as a percentage
+  (Silent 50 %, Standard 100 %, Sport 124 %, Ludicrous 166 %). Click it and pick a level; as in
+  OrcaSlicer with a Bambu printer, this works only while a print is running. It needs **Control
+  Printer**, like the Lamp. On two-nozzle printers the popup always starts at Standard, but the
+  button shows the real level.
+- **Move and home in the Device tab**: the X/Y pad, the Z buttons and the home button work while
+  the printer is idle or paused (OrcaSlicer disables them while it prints). Bambuddy sends each
+  move to the printer as G-code, which needs **Control Printer** on the API key. The printer does
+  not check its axis limits for these moves, so stay clear of the ends of travel. Homing while a
+  print is paused is refused: OrcaSlicer would home only X there, but Bambuddy always homes every
+  axis, which could run into the print. A failed move is reported in a notification.
 - **Bambuddy tab**: all printers. Click a printer for a camera snapshot (**Refresh camera** for a
   new one). The tab polls only while it is visible.
 - **Notifications** after a send: *queued* (or *waiting for a manual start*), *started printing*,
@@ -293,10 +317,17 @@ If you prefer not to enable the experimental printer agents:
 | This plate was sliced for X1C, but *printer* is a A1 Mini | select the matching printer preset and slice again |
 | The plugin is not allowed to start its background threads | you answered No to the thread prompt: reinstall the plugin, or restart and answer Yes |
 | OrcaSlicer has not allowed the plugin to connect to *host* yet / did not allow the plugin to connect | OrcaSlicer 2.5.0-beta and later: restart OrcaSlicer after setting the URL, and answer Yes to the network prompt |
+| Device tab very slow (status every 15-45 s) while the Bambuddy web UI is fine | fixed in this version: the plugin no longer waits for IPv6 addresses that never answer (a network with a broken IPv6 route), it tries IPv4 after 0.25 s as browsers do. It connects by host name only, so OrcaSlicer does not ask about single IP addresses; any it saved from a test build are unused |
 | Device tab says "Connecting..." or "Failed to connect to the printer" | the plugin got no status from Bambuddy. A notification *no status of printer for 30 s* gives the reason; check that Bambuddy is reachable |
 | This printer preset has a print host set … | clear the print host of the printer preset, then select the printer from the Bambuddy list in the Device tab |
 | OrcaSlicer selected this printer preset before the Bambuddy printer agent was ready … | OrcaSlicer 2.5.0-alpha: select another printer preset and then the Bambuddy one again |
 | Bambuddy no longer has this printer | the printer was deleted or deactivated in Bambuddy; select another one |
+| Could not turn the light on/off (*printer*): … 'can_control_printer' permission | the API key lacks **Control Printer**: create a key with it |
+| Could not turn the light on/off (*printer*): Printer not connected | Bambuddy has no connection to the printer; check it in Bambuddy |
+| Could not set the speed to *n* % (*printer*): … | the same causes and fixes as for the light |
+| Could not set the bed/nozzle/chamber to *n* °C (*printer*): … | the same causes as for the light; "Input should be less than or equal to …" is Bambuddy's limit |
+| Could not move X by … / home the axes (*printer*): … | the same causes and fixes as for the light |
+| Homing is not available while a print is paused | resume or stop the print first, or home from the printer |
 | The plugin may not read *file* … audit permission required | OrcaSlicer 2.5.0-beta or later refused a file read. For Print/Send, update the plugin and restart. For a file picked in the Bambuddy tab outside the export folder, answer Yes to OrcaSlicer's prompt and send again |
 
 The plugin logs to OrcaSlicer's Python log, `<data dir>/log/python_*.log`, with lines starting
@@ -316,7 +347,7 @@ OrcaSlicer's data directory (`<data dir>`) is `%APPDATA%\OrcaSlicer` on Windows,
 | A copy of the Bambuddy URL and export folder, for the permission request at load (fallback) | `<data dir>/orca_plugins/plugin_data/<plugin key>/state.json` |
 
 OrcaSlicer 2.5 offers plugins no encrypted secret store. Anyone who can read your OrcaSlicer data
-directory can read the API key, so give the key only the three permissions above. The settings
+directory can read the API key, so give the key only the permissions above. The settings
 pages never show a saved secret again: leave the field empty to keep it, or tick **Forget the
 saved API key**.
 
@@ -327,8 +358,11 @@ saved API key**.
   is in one file (`orca_adapter.py`).
 - **Access code prompt.** OrcaSlicer asks for an access code the first time each printer is
   selected. Any value works.
-- **No printer control yet.** Pause, resume, stop, temperatures, fans and AMS actions from the
-  Device tab are reported as not supported (phase 2).
+- **Printer control is limited to temperatures, the light, the print speed, and moving and
+  homing.** Pause, resume, stop, fans, the extruder buttons and AMS actions from the Device tab
+  are reported as not supported (phase 2).
+- **Moves are not limited to the axis range.** Neither OrcaSlicer nor Bambuddy knows where the
+  print head is, and the printer does not check its limits for G-code sent over the network.
 - **Camera settings**: the buttons above the Device tab camera (recording, timelapse, resolution)
   send printer commands, which the plugin answers as not supported, like the other controls.
 - **"Any printer of this model"** is only available in *Send a sliced file*. OrcaSlicer's print
@@ -355,7 +389,7 @@ saved API key**.
 ## Development
 
 ```
-python3 -m unittest discover -s tests                       # 99 tests; no OrcaSlicer, no printers
+python3 -m unittest discover -s tests                       # 202 tests; no OrcaSlicer, no printers
 BAMBUDDY_TEST_URL=http://127.0.0.1:8000 BAMBUDDY_TEST_KEY=bb_... \
   python3 -m unittest discover -s tests -p 'test_live*'      # against a real Bambuddy
 python3 tools/build_wheel.py                                # writes dist/*.whl (standard library only)
