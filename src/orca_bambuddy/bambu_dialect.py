@@ -125,6 +125,21 @@ def _ams_info(unit: dict, extruder_map: dict) -> str:
     return format(kind | extruder << 8, "x")
 
 
+def _humidity(unit: dict) -> dict:
+    """humidity and humidity_raw of an ams[] entry. Bambuddy's humidity is relative humidity in
+    percent (Bambu's humidity_raw); Bambu's humidity is a 1-5 index where 5 is driest.
+    OrcaSlicer draws the letter of a classic AMS from the index and falls back to 1 ("E") for
+    anything outside 1-5 (AMSItem.cpp AMSinfo::get_humidity_display_idx), so the percentage
+    must not go there. The index uses the bands OrcaSlicer itself applies to the percentage of
+    an AMS 2 Pro or HT. Without a reading both are left out and OrcaSlicer keeps its last value."""
+    percent = _num(unit.get("humidity"))
+    if percent is None:
+        return {}
+    percent = max(0, min(100, round(percent)))
+    level = 5 - min(4, percent // 20)  # <20 % 5, <40 % 4, <60 % 3, <80 % 2, else 1
+    return {"humidity": str(level), "humidity_raw": str(percent)}
+
+
 def _ams(status: dict, dual: bool = False) -> dict | None:
     units = status.get("ams") or []
     if not units:
@@ -155,7 +170,7 @@ def _ams(status: dict, dual: bool = False) -> dict | None:
             trays.append(entry)
         if uid < 4:
             exist_bits |= 1 << uid
-        entry = {"id": str(uid), "humidity": str(unit.get("humidity") or ""), "temp": str(unit.get("temp") or ""), "tray": trays}
+        entry = {"id": str(uid), **_humidity(unit), "temp": str(unit.get("temp") or ""), "tray": trays}
         if dual:
             entry["info"] = _ams_info(unit, status.get("ams_extruder_map") or {})
         ams_list.append(entry)

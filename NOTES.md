@@ -133,6 +133,19 @@ use is not shown. Bambuddy does not pass the sensor on; the plugin sends 1 unles
 `vt_tray` entry id 254, which the plugin sends with the fields of a `vir_slot` entry; without it
 the Ext slot shows "?". The temperature and AMS controls of the Device tab still answer "not supported".
 
+AMS humidity (both push shapes). Bambu sends two fields per unit and OrcaSlicer reads both as
+strings (`DevFilaSystem.cpp`): `humidity`, a 1-5 index where 5 is driest, and `humidity_raw`, the
+percentage. Which one is drawn depends on the unit's type (`AMSItem.cpp`
+`AMSinfo::get_humidity_display_idx`, the same in all three tags): a classic AMS (type 1, also every
+unit of a single-nozzle push, which carries no `info`) shows the index as a letter (5 = A ... 1 = E)
+and falls back to 1 for any other value; an AMS 2 Pro or HT shows the percentage and derives the
+icon from it (<20 % 5, <40 % 4, <60 % 3, <80 % 2, else 1). Bambuddy 1.2.5.7's status
+`ams[].humidity` is the percentage only (`utils/ams_humidity.py`; `None` when the printer sent no
+`humidity_raw`). Sent as `humidity` it made every unit show "E". The plugin now sends it as
+`humidity_raw` and the index computed with OrcaSlicer's bands as `humidity`; without a reading it
+sends neither, and OrcaSlicer keeps its last value (default 5, "A") since it cannot hide the
+indicator.
+
 ### Device tab camera
 
 Read from the sources of all three tags; the camera code is the same in the alpha, beta and rc
@@ -443,7 +456,7 @@ On the wire it is checked by the unit tests only; there was no real proxy to tes
 
 ## Verification log
 
-Automated (`python3 -m unittest discover -s tests`): 152 tests, 5 of them live tests that skip
+Automated (`python3 -m unittest discover -s tests`): 155 tests, 5 of them live tests that skip
 without `BAMBUDDY_TEST_URL`. They cover:
 - the REST client against a scripted HTTP server: headers, every error class including Cloudflare
   redirect, 403 and 413, timeouts, refused connections, multipart streaming, cancel, camera token
@@ -589,3 +602,8 @@ External spool (2026-11-02), reported by the user on the same P1S (grey PLA on t
 shown as "?"). Fixed by `vt_tray`. Checked in the 2.5.0-rc AppImage against the scripted Bambuddy
 (grey PLA, id 254): Ext shows PLA in grey while A3 feeds; with `tray_now` 254 the path runs from
 Ext to the extruder in grey. On the user's P1S afterwards: Ext shows the grey PLA.
+
+AMS humidity always "E" (2026-12-20), reported by the user. Read from the OrcaSlicer sources at
+`v2.5.0-alpha`, `v2.5.0-beta` and `v2.5.0-rc` (GitHub) and Bambuddy `v1.2.5.7`; see "AMS humidity"
+above. Unit-tested: the index at every band edge, the percentage passed as `humidity_raw`, no fields
+without a reading. Checked by the user in OrcaSlicer on a P1S with an AMS: works.
