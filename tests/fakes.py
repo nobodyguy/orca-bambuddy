@@ -116,6 +116,7 @@ def bambuddy_routes(server, *, printers=None, statuses=None, permissions=None, a
         for heater in ("nozzle", "bed", "chamber"):
             server.route("POST", f"/api/v1/printers/{p['id']}/temperature/{heater}",
                          body={"success": True, "message": f"{heater} temperature set"})
+        server.route("POST", f"/api/v1/printers/{p['id']}/print/stop", body={"success": True, "message": "Print stop command sent"})
         for action in ("xy-jog", "bed-jog", "home-axes"):
             server.route("POST", f"/api/v1/printers/{p['id']}/{action}", body={"success": True, "message": "sent"})
     state = {"files": {}, "queue": {}}

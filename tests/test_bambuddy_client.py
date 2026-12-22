@@ -321,6 +321,12 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(e.exception.kind, "permission")
         self.assertIn("can_control_printer", e.exception.message)
 
+    def test_stop_print_request(self):
+        self.client().stop_print(1)
+        r = self.server.requests[-1]
+        self.assertEqual((r["method"], r["path"]), ("POST", "/api/v1/printers/1/print/stop"))
+        self.assertEqual(r["headers"]["X-API-Key"], KEY)
+
     def test_print_speed_request(self):
         self.client().set_print_speed(1, 4)
         r = self.server.requests[-1]

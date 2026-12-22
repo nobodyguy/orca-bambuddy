@@ -9,10 +9,10 @@ server, and watch your printers without leaving the slicer.
   - **Add to queue**: the job waits in Bambuddy until you press Start there.
   - **Store only**: the file goes into the Bambuddy library.
 - **Your Bambuddy printers in OrcaSlicer**: they appear in the Device tab and the print dialog,
-  with live state, temperatures, progress, layers, AMS slots and the live camera; temperatures,
-  the Lamp switch and the print speed can be set there, and the X/Y/Z move and home buttons work.
-  OrcaSlicer maps filaments to AMS slots and warns when the plate was sliced for a different
-  printer model.
+  with live state, temperatures, progress, layers, AMS slots and the live camera; a print can be
+  stopped there, temperatures, the Lamp switch and the print speed can be set, and the X/Y/Z move
+  and home buttons work. OrcaSlicer maps filaments to AMS slots and warns when the plate was
+  sliced for a different printer model.
 - **A Bambuddy tab**: every printer at a glance (online/offline, state, job, progress, layer,
   remaining time, errors), a camera snapshot, a connection test, settings, and the sends of this
   session.
@@ -109,7 +109,7 @@ and tick only:
 | **Read Status** | list printers, show their status, follow queued jobs, the camera |
 | **Manage Queue** | Print now and Add to queue |
 | **Manage Library** | upload the sliced file |
-| **Control Printer** (optional) | set temperatures, the light and the print speed, and move and home the print head from the Device tab |
+| **Control Printer** (optional) | stop prints, set temperatures, the light and the print speed, and move and home the print head from the Device tab |
 
 Leave everything else unticked. Without **Control Printer** everything works except these Device
 tab controls. You can also limit the key to some printers. Copy the key: Bambuddy shows it only
@@ -269,6 +269,10 @@ OrcaSlicer cannot see its AMS, so Bambuddy maps the filaments when it starts the
   OrcaSlicer with a Bambu printer, this works only while a print is running. It needs **Control
   Printer**, like the Lamp. On two-nozzle printers the popup always starts at Standard, but the
   button shows the real level.
+- **Stop a print in the Device tab**: the stop button (after OrcaSlicer asks "Are you sure you
+  want to stop this print?") and the Stop of a printer error dialog stop the print through
+  Bambuddy, which records the job as cancelled. It needs **Control Printer**; a failure is
+  reported in a notification.
 - **Move and home in the Device tab**: the X/Y pad, the Z buttons and the home button work while
   the printer is idle or paused (OrcaSlicer disables them while it prints). Bambuddy sends each
   move to the printer as G-code, which needs **Control Printer** on the API key. The printer does
@@ -327,6 +331,7 @@ If you prefer not to enable the experimental printer agents:
 | Could not set the speed to *n* % (*printer*): … | the same causes and fixes as for the light |
 | Could not set the bed/nozzle/chamber to *n* °C (*printer*): … | the same causes as for the light; "Input should be less than or equal to …" is Bambuddy's limit |
 | Could not move X by … / home the axes (*printer*): … | the same causes and fixes as for the light |
+| Could not stop the print (*printer*): … | the same causes as for the light. Stop the print in Bambuddy or on the printer instead |
 | Homing is not available while a print is paused | resume or stop the print first, or home from the printer |
 | The plugin may not read *file* … audit permission required | OrcaSlicer 2.5.0-beta or later refused a file read. For Print/Send, update the plugin and restart. For a file picked in the Bambuddy tab outside the export folder, answer Yes to OrcaSlicer's prompt and send again |
 
@@ -358,9 +363,9 @@ saved API key**.
   is in one file (`orca_adapter.py`).
 - **Access code prompt.** OrcaSlicer asks for an access code the first time each printer is
   selected. Any value works.
-- **Printer control is limited to temperatures, the light, the print speed, and moving and
-  homing.** Pause, resume, stop, fans, the extruder buttons and AMS actions from the Device tab
-  are reported as not supported (phase 2).
+- **Printer control is limited to stopping, temperatures, the light, the print speed, and
+  moving and homing.** Pause, resume, fans, the extruder buttons and AMS actions from the Device
+  tab are reported as not supported (phase 2).
 - **Moves are not limited to the axis range.** Neither OrcaSlicer nor Bambuddy knows where the
   print head is, and the printer does not check its limits for G-code sent over the network.
 - **Camera settings**: the buttons above the Device tab camera (recording, timelapse, resolution)
@@ -389,7 +394,7 @@ saved API key**.
 ## Development
 
 ```
-python3 -m unittest discover -s tests                       # 202 tests; no OrcaSlicer, no printers
+python3 -m unittest discover -s tests                       # 206 tests; no OrcaSlicer, no printers
 BAMBUDDY_TEST_URL=http://127.0.0.1:8000 BAMBUDDY_TEST_KEY=bb_... \
   python3 -m unittest discover -s tests -p 'test_live*'      # against a real Bambuddy
 python3 tools/build_wheel.py                                # writes dist/*.whl (standard library only)

@@ -467,6 +467,42 @@ class AgentTest(ServiceTestBase):
         self.assertEqual(service.agent_command("bambuddy-00M01", self.lamp("chamber_light", "on")), bd.ERR_FAILED)
         self.assertIn("background threads", self.host.notes[-1][1])
 
+    # -- Device tab stop button --
+
+    def stop_requests(self, count, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            reqs = [r["path"] for r in self.server.requests if r["path"].endswith("/print/stop")]
+            if len(reqs) >= count or time.monotonic() > deadline:
+                return reqs
+            time.sleep(0.05)
+
+    def test_stop_button_stops_the_print_in_bambuddy(self):
+        self.service.agent_announce()
+        # MachineObject::command_task_abort, after "Are you sure you want to stop this print?"
+        abort = '{"print": {"command": "stop", "param": "", "sequence_id": "20005"}}'
+        self.assertEqual(self.service.agent_command("bambuddy-00M02", abort), bd.OK)
+        self.assertEqual(self.stop_requests(1), ["/api/v1/printers/2/print/stop"])
+        # MachineObject::command_hms_stop: the Stop of an HMS error dialog
+        hms = '{"print": {"command": "stop", "err": "0300_0100", "param": "reserve", "job_id": "7", "sequence_id": "20006"}}'
+        self.assertEqual(self.service.agent_command("bambuddy-00M02", hms), bd.OK)
+        self.assertEqual(len(self.stop_requests(2)), 2)
+        self.assertEqual(self.host.notes, [])
+
+    def test_stop_failure_is_reported(self):
+        self.service.agent_announce()
+        self.server.route("POST", "/api/v1/printers/1/print/stop", status=403,
+                          body={"detail": "API key does not have 'can_control_printer' permission"})
+        self.service._control("bambuddy-00M01", "stop the print", lambda c, pid: c.stop_print(pid))
+        text = self.host.notes[-1][1]
+        self.assertIn("could not stop the print (X1C Office)", text)
+        self.assertIn("'Control Printer'", text)
+
+    def test_pause_and_resume_are_still_not_supported(self):
+        for command in ("pause", "resume"):
+            msg = json.dumps({"print": {"command": command, "param": "", "sequence_id": "1"}})
+            self.assertEqual(self.service.agent_command("bambuddy-00M01", msg), bd.ERR_NOT_SUPPORTED)
+
     # -- Device tab speed --
 
     def speed(self, level):

@@ -194,6 +194,27 @@ per-session secret path `/<secret>/<printer id>`:
   (`PluginAuditManager.cpp` `network_permission_matches`). The URL is empty until the socket is
   bound, which is the next Monitor update.
 
+### Device tab stop button
+
+Read from the sources of all three tags; `StatusPanel::on_subtask_abort` and
+`MachineObject::command_task_abort` are the same in each. The stop button asks "Are you sure you
+want to stop this print?" and then publishes `{"print": {"command": "stop", "param": ""}}` through
+`publish_json`, so `send_message_to_printer` gets it; until now the plugin answered -7010, which
+showed "This control is not supported on this printer." The same `print.stop` also comes from the
+Stop of an HMS error dialog (`command_hms_stop`: `param` "reserve", `err`, `job_id`), from
+`command_task_cancel` (`job_id`) and when a flow calibration is stopped (`command_stop_extrusion_cali`);
+all of them mean "stop the current job".
+
+Bambuddy 1.2.5.7: `POST /printers/{id}/print/stop` (`printers:control`) sends `{"print":
+{"command": "stop"}}` to the printer (`bambu_mqtt.stop_print`) and marks the printer as stopped by
+the user, so the archive records the job as cancelled rather than failed; 400 when the printer is
+not connected.
+
+So `Service.agent_command` answers every `print.stop` with one request on the device thread
+(`agent_stop`) and 0 at once; a failure is a notification as for the other controls. After a
+successful request the next push goes out at once, so the Device tab shows the new state as soon
+as Bambuddy has it. Pause and resume still answer -7010.
+
 ### Device tab moves and homing
 
 Read from the sources of all three tags. `StatusPanel.cpp` (`on_axis_ctrl_xy`, `on_axis_ctrl_z_*`)
@@ -559,6 +580,7 @@ so the plugin is not presented as an official product of either.
 | `POST /printers/{id}/xy-jog?x=&y=` | printers:control (Control Printer) | Device tab X/Y moves |
 | `POST /printers/{id}/bed-jog?distance=` | printers:control | Device tab Z moves (G-code Z, unchanged) |
 | `POST /printers/{id}/home-axes` | printers:control | Device tab home button (full `G28`) |
+| `POST /printers/{id}/print/stop` | printers:control | Device tab stop button, Stop of an HMS dialog |
 
 ### Mapping of the three actions
 
@@ -676,7 +698,7 @@ On the wire it is checked by the unit tests only; there was no real proxy to tes
 
 ## Verification log
 
-Automated (`python3 -m unittest discover -s tests`): 202 tests, 5 of them live tests that skip
+Automated (`python3 -m unittest discover -s tests`): 206 tests, 5 of them live tests that skip
 without `BAMBUDDY_TEST_URL`. They cover:
 - the REST client against a scripted HTTP server: headers, every error class including Cloudflare
   redirect, 403 and 413, timeouts, refused connections, multipart streaming, cancel, camera token
@@ -873,3 +895,10 @@ Merge of the move/home branch with the Lamp, speed and temperature work (2026-12
 homing now go through the shared `Service._submit_control` / `_control` (its own copy, `_motion` and
 `motion_error`, is gone), so their notifications read "could not move X by +10 mm (*printer*): …"
 like the other controls. 195 tests. Checked by the user in OrcaSlicer on a P1S.
+
+Device tab stop button (2026-12-20), reported by the user: stopping a print did not work. Read
+from the OrcaSlicer sources at `v2.5.0-alpha`, `v2.5.0-beta` and `v2.5.0-rc` (GitHub) and Bambuddy
+`v1.2.5.7`; see "Device tab stop button". Unit-tested: the route, the stop button's and the HMS
+dialog's message, the 403 without Control Printer, pause and resume still not supported. Not
+verified: the GUI in any of the three AppImages (made on macOS, without the AppImages or Xvfb),
+the route against a running Bambuddy 1.2.5.7, and a real print being stopped.

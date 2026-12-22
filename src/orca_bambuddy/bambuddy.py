@@ -35,8 +35,8 @@ REQUIRED_PERMISSIONS = {
     "camera:view": ("can_read_status", "show the camera"),
     "library:upload": ("can_manage_library", "upload files"),
     "queue:create": ("can_queue", "queue and start prints"),
-    "printers:control": ("can_control_printer", "set temperatures, the light and the print speed, and move "
-                         "and home the print head from the Device tab"),
+    "printers:control": ("can_control_printer", "stop prints, set temperatures, the light and the print speed, "
+                         "and move and home the print head from the Device tab"),
 }
 # How Bambuddy's Settings > API Keys dialog labels each flag.
 SCOPE_LABELS = {
@@ -610,6 +610,11 @@ class BambuddyClient:
         """Switch the chamber light. Bambuddy sends ledctrl for both chamber_light and
         chamber_light2 (bambu_mqtt.set_chamber_light; the H2D has two)."""
         return self._json("POST", f"/printers/{int(printer_id)}/chamber-light", params={"on": "true" if on else "false"})
+
+    def stop_print(self, printer_id: int) -> dict:
+        """Stop the current print. Bambuddy sends print.stop to the printer
+        (bambu_mqtt.stop_print) and records the job as cancelled by the user."""
+        return self._json("POST", f"/printers/{int(printer_id)}/print/stop")
 
     def set_print_speed(self, printer_id: int, level: int) -> dict:
         """Set the speed level: 1 silent, 2 standard, 3 sport, 4 ludicrous. Bambuddy sends

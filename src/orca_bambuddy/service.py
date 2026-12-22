@@ -988,8 +988,8 @@ class Service:
         return {"connected": False}
 
     def agent_command(self, dev: str, json_str: str) -> int:
-        """send_message*(): answer the queries the device layer needs, the Lamp switch, the
-        speed level, and the nozzle (two-nozzle printers) and chamber targets."""
+        """send_message*(): answer the queries the device layer needs, the stop button, the
+        Lamp switch, the speed level, and the nozzle (two-nozzle printers) and chamber targets."""
         section, command = bd.command_of(json_str)
         if section == "info" and command == "get_version":
             self.submit_device(lambda: self.agent.emit("local_message", dev, bd.version_info(self.server_version or "?")))
@@ -1000,6 +1000,8 @@ class Service:
         if section == "pushing" or (section == "print" and command in ("push_status", "pushall")):
             self.agent.next_push = 0.0
             return bd.OK
+        if section == "print" and command == "stop":
+            return self.agent_stop(dev)
         if section == "system" and command == "ledctrl":
             return self.agent_light(dev, *bd.led_control(json_str))
         if section == "print" and command == "print_speed":
@@ -1007,11 +1009,22 @@ class Service:
         if section == "print" and command in ("set_nozzle_temp", "set_ctt"):
             parsed = bd.temperature_command(json_str)
             return self.agent_temperature(dev, *parsed) if parsed else bd.ERR_NOT_SUPPORTED
-        # Pause/resume/stop, AMS and camera commands are phase 2. The Device tab's moves,
+        # Pause/resume, AMS and camera commands are phase 2. The Device tab's moves,
         # homing, and bed and one-nozzle targets arrive as agent methods (orca_adapter).
         return bd.ERR_NOT_SUPPORTED
 
     # ---- Device tab controls ----------------------------------------------------
+
+    def agent_stop(self, dev: str) -> int:
+        """print.stop, on the UI thread: the stop button after OrcaSlicer's "Are you sure you want
+        to stop this print?" (StatusPanel on_subtask_abort, MachineObject::command_task_abort),
+        and the Stop of an HMS error dialog (command_hms_stop), which adds err/job_id."""
+
+        def call(client: BambuddyClient, printer_id: int) -> None:
+            client.stop_print(printer_id)
+            self.agent.next_push = 0.0  # show the new state as soon as Bambuddy has it
+
+        return self._submit_control(dev, "stop the print", call)
 
     def agent_light(self, dev: str, node: str, mode: str) -> int:
         """The Lamp switch, on the UI thread: ledctrl for chamber_light, then chamber_light2.
