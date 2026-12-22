@@ -87,7 +87,7 @@ class DialectTest(unittest.TestCase):
             "connected": True, "state": "RUNNING", "progress": 42.5, "remaining_time": 37, "layer_num": 12,
             "total_layers": 200, "subtask_name": "Benchy", "temperatures": {"nozzle": 220.4, "nozzle_target": 220, "bed": 60, "bed_target": 60},
             "nozzles": [{"nozzle_type": "hardened_steel", "nozzle_diameter": "0.4"}], "tray_now": 2,
-            "ams": [{"id": 0, "humidity": 3, "temp": 25.1, "tray": [
+            "ams": [{"id": 0, "humidity": 33, "temp": 25.1, "tray": [
                 {"id": 0, "tray_type": "PLA", "tray_color": "ff0000ff", "tray_info_idx": "GFA00", "remain": 80},
                 {"id": 1, "tray_type": None}, {"id": 2, "tray_type": "PETG", "tray_color": "00FF00FF"}]}],
         }
@@ -101,6 +101,7 @@ class DialectTest(unittest.TestCase):
         ams = p["ams"]
         self.assertEqual((ams["ams_exist_bits"], ams["tray_exist_bits"], ams["tray_now"]), ("1", "5", "2"))
         self.assertEqual(p["hw_switch_state"], 1)  # tray 2 loaded: OrcaSlicer draws the path to the extruder
+        self.assertEqual((ams["ams"][0]["humidity"], ams["ams"][0]["humidity_raw"]), ("4", "33"))
         trays = ams["ams"][0]["tray"]
         self.assertEqual(trays[0]["tray_color"], "FF0000FF")
         self.assertEqual(trays[1], {"id": "1"})  # empty slot
@@ -116,11 +117,27 @@ class DialectTest(unittest.TestCase):
             "mc_remaining_time": 0, "layer_num": 0, "total_layer_num": 0, "subtask_name": "", "gcode_file": "",
             "stg_cur": -1, "wifi_signal": "", "nozzle_temper": 25.0, "bed_temper": 22.0,
             "nozzle_diameter": "0.4", "nozzle_type": "stainless_steel", "hw_switch_state": 0,
-            "ams": {"ams": [{"id": "0", "humidity": "", "temp": "", "tray": [
+            "ams": {"ams": [{"id": "0", "temp": "", "tray": [
                 {"id": "0", "tray_type": "PLA", "tray_color": "FFFFFFFF", "tray_info_idx": "", "tray_sub_brands": "",
                  "tray_id_name": "", "remain": 0, "nozzle_temp_min": "", "nozzle_temp_max": ""}]}],
                 "ams_exist_bits": "1", "tray_exist_bits": "1", "tray_now": "255", "version": 1},
         })
+
+    def test_ams_humidity_index_from_percent(self):
+        # Bambuddy sends percent; OrcaSlicer's classic AMS draws the 1-5 index (5 = A, 1 = E).
+        def fields(humidity):
+            st = {"ams": [{"id": 0, "humidity": humidity, "tray": []}]}
+            unit = json.loads(bd.push_status(st, 1))["print"]["ams"]["ams"][0]
+            return unit.get("humidity"), unit.get("humidity_raw")
+
+        self.assertEqual(fields(0), ("5", "0"))
+        self.assertEqual(fields(19), ("5", "19"))
+        self.assertEqual(fields(20), ("4", "20"))
+        self.assertEqual(fields(45.6), ("3", "46"))
+        self.assertEqual(fields(79), ("2", "79"))
+        self.assertEqual(fields(80), ("1", "80"))
+        self.assertEqual(fields(100), ("1", "100"))
+        self.assertEqual(fields(None), (None, None))  # no reading: OrcaSlicer keeps its own value
 
     def test_is_dual(self):
         self.assertTrue(bd.is_dual({"nozzle_count": 2}, {}))
