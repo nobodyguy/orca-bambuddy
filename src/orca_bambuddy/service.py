@@ -971,7 +971,7 @@ class Service:
         a.dual[dev] = a.dual.get(dev, False) or bd.is_dual(printer, status)
         a.sequence += 1
         status = self._with_requested(dev, status)
-        a.emit("local_message", dev, bd.push_status(status, a.sequence, a.dual[dev]))
+        a.emit("local_message", dev, bd.push_status(status, a.sequence, a.dual[dev], printer.get("model")))
 
     def _status_failed(self, dev: str, printer: dict, e: BambuddyError) -> dict:
         a = self.agent
@@ -989,7 +989,8 @@ class Service:
 
     def agent_command(self, dev: str, json_str: str) -> int:
         """send_message*(): answer the queries the device layer needs, the stop button, the
-        Lamp switch, the speed level, and the nozzle (two-nozzle printers) and chamber targets."""
+        Lamp switch, the speed level, the fans, and the nozzle (two-nozzle printers) and chamber
+        targets."""
         section, command = bd.command_of(json_str)
         if section == "info" and command == "get_version":
             self.submit_device(lambda: self.agent.emit("local_message", dev, bd.version_info(self.server_version or "?")))
@@ -1009,6 +1010,10 @@ class Service:
         if section == "print" and command in ("set_nozzle_temp", "set_ctt"):
             parsed = bd.temperature_command(json_str)
             return self.agent_temperature(dev, *parsed) if parsed else bd.ERR_NOT_SUPPORTED
+        if section == "print" and command in ("set_fan", "gcode_line"):
+            # Other G-code than the fan popup's M106 stays unsupported: Bambuddy has no route for it.
+            parsed = bd.fan_command(json_str)
+            return self.agent_fan(dev, *parsed) if parsed else bd.ERR_NOT_SUPPORTED
         # Pause/resume, AMS and camera commands are phase 2. The Device tab's moves,
         # homing, and bed and one-nozzle targets arrive as agent methods (orca_adapter).
         return bd.ERR_NOT_SUPPORTED
@@ -1052,6 +1057,22 @@ class Service:
             self._hold_requested(dev, "speed_level", level)
 
         return self._submit_control(dev, f"set the speed to {bd.SPEED_MAGNITUDES[level]} %", call)
+
+    def agent_fan(self, dev: str, fan: int, speed: int) -> int:
+        """The fan popup, on the UI thread (FanControlNew::command_control_fan): fan 1 part
+        cooling, 2 auxiliary, 3 chamber, at 0-100 %. OrcaSlicer asks first while printing."""
+        if fan not in bd.FANS or not 0 <= speed <= 100:
+            return bd.ERR_NOT_SUPPORTED
+        name, key, label = bd.FANS[fan]
+
+        def call(client: BambuddyClient, printer_id: int) -> None:
+            client.set_fan_speed(printer_id, name, speed)
+            # The printer reports fans in 15 steps, so Bambuddy's percentage seldom equals the
+            # one set and the hold usually runs its full CONTROL_HOLD_S; the popup shows the
+            # same level either way (ten steps, FanControlPopupNew::update_fan_data).
+            self._hold_requested(dev, key, speed)
+
+        return self._submit_control(dev, f"set the {label} to {speed} %", call)
 
     def agent_move(self, dev: str, axis: str, distance: float) -> int:
         """command_axis_control(), on the UI thread: move X or Y, or change the nozzle-bed gap

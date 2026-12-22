@@ -117,6 +117,7 @@ class DialectTest(unittest.TestCase):
             "mc_remaining_time": 0, "layer_num": 0, "total_layer_num": 0, "subtask_name": "", "gcode_file": "",
             "stg_cur": -1, "wifi_signal": "", "nozzle_temper": 25.0, "bed_temper": 22.0,
             "nozzle_diameter": "0.4", "nozzle_type": "stainless_steel", "hw_switch_state": 0,
+            "support_aux_fan": False, "support_chamber_fan": False, "fan_gear": 0,
             "ams": {"ams": [{"id": "0", "temp": "", "tray": [
                 {"id": "0", "tray_type": "PLA", "tray_color": "FFFFFFFF", "tray_info_idx": "", "tray_sub_brands": "",
                  "tray_id_name": "", "remain": 0, "nozzle_temp_min": "", "nozzle_temp_max": ""}]}],
@@ -235,6 +236,38 @@ class DialectTest(unittest.TestCase):
             p = json.loads(bd.push_status(st, 1))["print"]
             self.assertNotIn("spd_lvl", p)
             self.assertNotIn("spd_mag", p)
+
+    def test_fans_from_bambuddy_status(self):
+        st = {"connected": True, "state": "RUNNING", "cooling_fan_speed": 100, "big_fan1_speed": 47, "big_fan2_speed": 0}
+        p = json.loads(bd.push_status(st, 1, model="X1C"))["print"]
+        # DevFan::ParseV1_0: part cooling in byte 0, auxiliary in byte 1, chamber in byte 2, 0-255 each
+        self.assertEqual(p["fan_gear"], 255 | 120 << 8)
+        self.assertEqual((p["support_aux_fan"], p["support_chamber_fan"]), (True, True))
+        p = json.loads(bd.push_status({**st, "big_fan1_speed": None}, 1, dual=True, model="H2D"))["print"]
+        self.assertEqual((p["fan_gear"], p["support_aux_fan"]), (255, True))
+        for model in ("A1 Mini", "P1P", None):  # open frame or unknown: the part cooling fan only
+            p = json.loads(bd.push_status(st, 1, model=model))["print"]
+            self.assertEqual((p["support_aux_fan"], p["support_chamber_fan"]), (False, False), model)
+        p = json.loads(bd.push_status({"connected": False, "cooling_fan_speed": 100}, 1, model="X1C"))["print"]
+        self.assertNotIn("fan_gear", p)
+
+    def test_fan_command(self):
+        # DevFan::command_control_fan (one-nozzle push) and command_control_fan_new (two-nozzle)
+        old = '{"print": {"command": "gcode_line", "param": "M106 P1 S127 \\n", "sequence_id": "20001"}}'
+        self.assertEqual(bd.command_of(old), ("print", "gcode_line"))
+        self.assertEqual(bd.fan_command(old), (1, 50))
+        self.assertEqual(bd.fan_command('{"print": {"command": "gcode_line", "param": "M106 P3 S255 \\n"}}'), (3, 100))
+        self.assertEqual(bd.fan_command('{"print": {"command": "gcode_line", "param": "M106 P2 S0 \\n"}}'), (2, 0))
+        new = '{"print": {"command": "set_fan", "sequence_id": "20002", "fan_index": 2, "speed": 70}}'
+        self.assertEqual(bd.fan_command(new), (2, 70))
+        for bad in ('{"print": {"command": "gcode_line", "param": "G28 \\n"}}',
+                    '{"print": {"command": "gcode_line", "param": "M106 P1 S300 \\n"}}',
+                    '{"print": {"command": "gcode_line", "param": "M106 P1 S100\\nG28\\n"}}',
+                    '{"print": {"command": "set_fan", "fan_index": 1, "speed": 101}}',
+                    '{"print": {"command": "set_fan", "fan_index": true, "speed": 50}}',
+                    '{"print": {"command": "set_fan", "fan_index": 1}}',
+                    '{"print": {"command": "set_airduct", "modeId": 0}}', "[]", "not json"):
+            self.assertIsNone(bd.fan_command(bad), bad)
 
     def test_print_speed_level(self):
         # MachineObject::command_set_printing_speed

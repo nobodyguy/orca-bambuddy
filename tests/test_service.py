@@ -575,6 +575,68 @@ class AgentTest(ServiceTestBase):
         self.assertIn("'Control Printer'", self.host.notes[-1][1])
         self.assertEqual(self.service.agent.requested, {})
 
+    # -- Device tab fans --
+
+    def fan_requests(self, count, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            reqs = [r["path"] for r in self.server.requests if "/fan-speed" in r["path"]]
+            if len(reqs) >= count or time.monotonic() > deadline:
+                return reqs
+            time.sleep(0.05)
+
+    def test_fan_popup_sets_the_fans_in_bambuddy(self):
+        self.service.agent_announce()
+        dev = "bambuddy-00M02"
+        # FanControlNew::command_control_fan: M106 for a one-nozzle push, set_fan for a two-nozzle one
+        old = '{"print": {"command": "gcode_line", "param": "M106 P1 S255 \\n", "sequence_id": "1"}}'
+        self.assertEqual(self.service.agent_command(dev, old), bd.OK)
+        new = '{"print": {"command": "set_fan", "sequence_id": "2", "fan_index": 3, "speed": 30}}'
+        self.assertEqual(self.service.agent_command(dev, new), bd.OK)
+        off = '{"print": {"command": "gcode_line", "param": "M106 P2 S0 \\n", "sequence_id": "3"}}'
+        self.assertEqual(self.service.agent_command(dev, off), bd.OK)
+        self.assertEqual(self.fan_requests(3), ["/api/v1/printers/2/fan-speed?fan=part&speed=100",
+                                                "/api/v1/printers/2/fan-speed?fan=chamber&speed=30",
+                                                "/api/v1/printers/2/fan-speed?fan=aux&speed=0"])
+        self.assertEqual(self.host.notes, [])
+
+    def test_other_fans_and_gcode_are_not_supported(self):
+        for msg in ('{"print": {"command": "gcode_line", "param": "M106 P10 S255 \\n"}}',
+                    '{"print": {"command": "set_fan", "fan_index": 6, "speed": 50}}',
+                    '{"print": {"command": "gcode_line", "param": "G28 \\n"}}',
+                    '{"print": {"command": "set_airduct", "modeId": 1, "submode": -1}}'):
+            self.assertEqual(self.service.agent_command("d", msg), bd.ERR_NOT_SUPPORTED, msg)
+        time.sleep(0.3)
+        self.assertEqual(self.fan_requests(0, timeout=0), [])
+
+    def test_set_fan_is_shown_until_bambuddy_reports_it(self):
+        self.service.agent_announce()
+        dev = "bambuddy-00M01"
+        self.service.agent.connected = dev
+        status = {"connected": True, "state": "IDLE", "cooling_fan_speed": 0, "big_fan1_speed": 0, "big_fan2_speed": 0}
+        self.server.route("GET", "/api/v1/printers/1/status", body=status)
+        self.service.agent_fan(dev, 2, 60)
+        self.fan_requests(1)
+        for _ in range(50):
+            if dev in self.service.agent.requested:
+                break
+            time.sleep(0.05)
+        self.service.agent_push_status()
+        self.assertEqual(self.pushes()[-1]["fan_gear"], 153 << 8)  # 60 % of 255, auxiliary byte
+        self.server.route("GET", "/api/v1/printers/1/status", body={**status, "big_fan1_speed": 60})
+        self.service.agent_push_status()
+        self.assertNotIn(dev, self.service.agent.requested)  # Bambuddy agrees: done
+
+    def test_fan_failure_is_reported(self):
+        self.service.agent_announce()
+        self.server.route("POST", "/api/v1/printers/1/fan-speed", status=403,
+                          body={"detail": "API key does not have 'can_control_printer' permission"})
+        self.service._control("bambuddy-00M01", "set the part cooling fan to 50 %",
+                              lambda c, pid: c.set_fan_speed(pid, "part", 50))
+        self.assertIn("could not set the part cooling fan to 50 % (X1C Office)", self.host.notes[-1][1])
+        self.assertIn("'Control Printer'", self.host.notes[-1][1])
+        self.assertEqual(self.service.agent.requested, {})
+
     # -- Device tab temperatures --
 
     def temp_requests(self, count, timeout=5.0):

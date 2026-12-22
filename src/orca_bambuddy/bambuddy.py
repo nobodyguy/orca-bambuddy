@@ -35,8 +35,8 @@ REQUIRED_PERMISSIONS = {
     "camera:view": ("can_read_status", "show the camera"),
     "library:upload": ("can_manage_library", "upload files"),
     "queue:create": ("can_queue", "queue and start prints"),
-    "printers:control": ("can_control_printer", "stop prints, set temperatures, the light and the print speed, "
-                         "and move and home the print head from the Device tab"),
+    "printers:control": ("can_control_printer", "stop prints, set temperatures, the fans, the light and the "
+                         "print speed, and move and home the print head from the Device tab"),
 }
 # How Bambuddy's Settings > API Keys dialog labels each flag.
 SCOPE_LABELS = {
@@ -629,6 +629,12 @@ class BambuddyClient:
         if heater == "nozzle":
             params["nozzle"] = str(int(nozzle))
         return self._json("POST", f"/printers/{int(printer_id)}/temperature/{heater}", params=params)
+
+    def set_fan_speed(self, printer_id: int, fan: str, speed: int) -> dict:
+        """Set a fan to ``speed`` % (0-100). ``fan`` is part, aux, chamber or aux2; Bambuddy
+        sends M106 P<1|2|3|10> S<0-255> to the printer (bambu_mqtt.set_fan_speed) and
+        answers 400 for an aux2 the printer does not report."""
+        return self._json("POST", f"/printers/{int(printer_id)}/fan-speed", params={"fan": fan, "speed": str(int(speed))})
 
     # Motion.
     # Bambuddy sends each as G91 / G1 ... / G90 over MQTT (routes/printers.py). Nothing

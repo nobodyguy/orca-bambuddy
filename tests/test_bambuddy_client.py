@@ -343,6 +343,14 @@ class ClientTest(unittest.TestCase):
             ("POST", "/api/v1/printers/1/temperature/bed?target=60"),
             ("POST", "/api/v1/printers/1/temperature/chamber?target=0")])
 
+    def test_fan_speed_requests(self):
+        c = self.client()
+        c.set_fan_speed(1, "part", 50)
+        c.set_fan_speed(1, "chamber", 0)
+        self.assertEqual([(r["method"], r["path"]) for r in self.server.requests[-2:]], [
+            ("POST", "/api/v1/printers/1/fan-speed?fan=part&speed=50"),
+            ("POST", "/api/v1/printers/1/fan-speed?fan=chamber&speed=0")])
+
     def test_temperature_out_of_range(self):
         self.server.route("POST", "/api/v1/printers/1/temperature/bed", status=422, body={"detail": [
             {"type": "less_than_equal", "loc": ["query", "target"], "msg": "Input should be less than or equal to 140"}]})

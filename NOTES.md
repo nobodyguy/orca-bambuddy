@@ -298,6 +298,47 @@ Bambuddy 1.2.5.7 controls that could serve the other buttons (`routes/printers.p
 `ams/load?tray_id=&extruder_id=`, `ams/unload`, `print-options`, `calibration`. There is no route
 for arbitrary G-code.
 
+### Device tab fans
+
+Read from the sources of all three tags; `DevFan.h`/`DevFan.cpp`, `FanControl.cpp` and the fan
+parts of `StatusPanel.cpp` and `DeviceManager.cpp` are the same in each.
+
+- The fan button (`StatusPanel::on_nozzle_fan_switch`, enabled when connected) opens
+  `FanControlPopupNew`. Without `device.airduct` (`DevFan::ParseV3_0`) it builds the list with
+  `converse_to_duct`: the part cooling fan (id 1) always, the auxiliary (2) and chamber (3) fans
+  only with `support_aux_fan`; `converse_to_duct` gates the chamber fan on the aux flag too, and
+  `GetSupportChamberFan` returns the aux flag. `support_aux_fan` and `support_chamber_fan` are
+  read from `print` (`DevFan::ParseV2_0`, under `!key_field_only`), so each push has to carry
+  them; the popup is built anew at every click.
+- The popup shows each fan's level (0-10) as `round(speed / 25.5)` of `DevFan`'s 0-255 values,
+  which `ParseV1_0` takes from `fan_gear` (byte 0 part, byte 1 aux, byte 2 chamber) or, without
+  it, from `cooling_fan_speed`/`big_fan1_speed`/`big_fan2_speed` as strings in 15 steps. Missing
+  fields read 0. After a click the popup ignores 6 updates (`m_fan_set_time_out`).
+- A click (`FanControlNew::command_control_fan`, level 0-10) publishes, through `publish_json`,
+  `{"print": {"command": "gcode_line", "param": "M106 P<id> S<level * 25.5> \n"}}` when
+  `is_enable_np` is false (`DevFan::command_control_fan`; the one-nozzle push has no
+  `cfg`/`fun`/`aux`/`stat`), and `{"print": {"command": "set_fan", "fan_index": <id>, "speed":
+  <level * 10>}}` when it is true (`command_control_fan_new`; the two-nozzle push). Switching on is
+  level 10. While printing, OrcaSlicer asks "Changing fan speed during printing may affect print
+  quality" once per popup.
+- Air duct modes (`set_airduct`) exist only with `device.airduct`; the plugin does not send it.
+
+Bambuddy 1.2.5.7: `POST /printers/{id}/fan-speed?fan=part|aux|chamber|aux2&speed=0-100`
+(`printers:control`) sends `M106 P<1|2|3|10> S<speed * 2.55>` (`bambu_mqtt.set_fan_speed`); `aux2`
+is refused when the printer reports no airduct part 10. The status has `cooling_fan_speed`,
+`big_fan1_speed`, `big_fan2_speed` (0-100 %, `None` when unknown) and `left_aux_fan_speed`; the
+printer reports the first three in 15 steps, which Bambuddy turns into percentages. Bambuddy's
+printer card shows the chamber fan only for `MODELS_WITH_CHAMBER_FAN` (open-frame models report
+0).
+
+So the push carries `fan_gear` from the three percentages while the printer is connected, and
+`support_aux_fan` = `support_chamber_fan` = the model is in that list
+(`bambu_dialect.ENCLOSED_MODELS`). `Service.agent_command` turns both commands into one
+`fan-speed` request on the device thread (`agent_fan`), answers 0, and holds the set percentage
+like the other controls. Because of the 15 steps Bambuddy seldom reports exactly the percentage
+that was set, so the hold usually runs its full `CONTROL_HOLD_S`; the popup's level is the same
+either way. Other G-code in `gcode_line`, ids other than 1-3 and `set_airduct` answer -7010.
+
 ### Device tab Lamp switch
 
 Read from the sources of all three tags; `StatusPanel::on_lamp_switch`, `DevLamp.cpp`,
@@ -581,6 +622,7 @@ so the plugin is not presented as an official product of either.
 | `POST /printers/{id}/bed-jog?distance=` | printers:control | Device tab Z moves (G-code Z, unchanged) |
 | `POST /printers/{id}/home-axes` | printers:control | Device tab home button (full `G28`) |
 | `POST /printers/{id}/print/stop` | printers:control | Device tab stop button, Stop of an HMS dialog |
+| `POST /printers/{id}/fan-speed?fan=&speed=` | printers:control | Device tab fan popup (part, aux, chamber) |
 
 ### Mapping of the three actions
 
@@ -698,7 +740,7 @@ On the wire it is checked by the unit tests only; there was no real proxy to tes
 
 ## Verification log
 
-Automated (`python3 -m unittest discover -s tests`): 206 tests, 5 of them live tests that skip
+Automated (`python3 -m unittest discover -s tests`): 213 tests, 5 of them live tests that skip
 without `BAMBUDDY_TEST_URL`. They cover:
 - the REST client against a scripted HTTP server: headers, every error class including Cloudflare
   redirect, 403 and 413, timeouts, refused connections, multipart streaming, cancel, camera token
@@ -902,3 +944,11 @@ from the OrcaSlicer sources at `v2.5.0-alpha`, `v2.5.0-beta` and `v2.5.0-rc` (Gi
 dialog's message, the 403 without Control Printer, pause and resume still not supported. Not
 verified: the GUI in any of the three AppImages (made on macOS, without the AppImages or Xvfb),
 the route against a running Bambuddy 1.2.5.7, and a real print being stopped.
+
+Device tab fans (2026-12-22), reported by the user: the fan controls did not work (every click
+answered -7010, and the popup showed 0 for every fan). Read from the OrcaSlicer sources at
+`v2.5.0-alpha`, `v2.5.0-beta` and `v2.5.0-rc` (GitHub) and Bambuddy `v1.2.5.7`; see "Device tab
+fans". Unit-tested: `fan_gear` and the support flags in the push (enclosed, open-frame and unknown
+models, offline), both command forms (M106 and `set_fan`) and the bad ones, the `fan-speed` route,
+the hold, the 403 without Control Printer. Checked by the user in OrcaSlicer on a P1S: works. The
+two-nozzle `set_fan` is unit-tested only (a P1S has one nozzle).

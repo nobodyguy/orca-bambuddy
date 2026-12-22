@@ -10,6 +10,7 @@ Moonraker agent, which does the same translation for Klipper printers.
 from __future__ import annotations
 
 import json
+import re
 
 from .matching import normalize_model
 
@@ -275,8 +276,9 @@ def dual_fields(status: dict) -> dict:
     }
 
 
-def push_status(status: dict, sequence: int, dual: bool = False) -> str:
-    """A full push_status message from Bambuddy's GET /printers/{id}/status."""
+def push_status(status: dict, sequence: int, dual: bool = False, model: str | None = None) -> str:
+    """A full push_status message from Bambuddy's GET /printers/{id}/status; ``model`` is the
+    printer's model from Bambuddy's printer list."""
     temps = status.get("temperatures") or {}
     state = status.get("state") if status.get("connected") else None
     p: dict = {
@@ -342,12 +344,75 @@ def push_status(status: dict, sequence: int, dual: bool = False) -> str:
         # preselects Standard while the label is still right.
         p["spd_lvl"] = int(level)
         p["spd_mag"] = SPEED_MAGNITUDES[int(level)]
+    p.update(fan_fields(status, model))
     ams = _ams(status, dual)
     if ams:
         p["ams"] = ams
     if dual:
         p.update(dual_fields(status))
     return json.dumps({"print": p})
+
+
+# The Device tab's fans by OrcaSlicer's id (DevFan.h AIR_FUN, which the fan popup sends as the
+# M106 P value or set_fan fan_index): Bambuddy's fan-speed name, the status field that reports
+# the fan (0-100 %), and the name in notifications. Bambuddy's ids are the same
+# (routes/printers.py set_fan_speed). Its "aux2" (id 10) is not here: OrcaSlicer lists that fan
+# only from device.airduct, which the plugin does not send.
+FANS = {
+    1: ("part", "cooling_fan_speed", "part cooling fan"),
+    2: ("aux", "big_fan1_speed", "auxiliary fan"),
+    3: ("chamber", "big_fan2_speed", "chamber fan"),
+}
+
+# Models with an auxiliary and a chamber fan: Bambuddy 1.2.5.7's MODELS_WITH_CHAMBER_FAN
+# (frontend PrintersPage.tsx). Open-frame models (A1, A1 Mini, A2L, P1P) report 0 for both.
+ENCLOSED_MODELS = frozenset(["X1C", "X1", "X1E", "X2D", "P1S", "P2S", "H2D", "H2D Pro", "H2C", "H2S"])
+
+
+def _pwm(percent) -> int:
+    return round(max(0.0, min(100.0, float(percent))) * 255 / 100)
+
+
+def fan_fields(status: dict, model: str | None) -> dict:
+    """The fan popup's fields. Without airduct data the popup lists the part cooling fan, and
+    the auxiliary and chamber fans only with support_aux_fan (StatusPanel on_nozzle_fan_switch,
+    DevFan::converse_to_duct, which also gates the chamber fan on it; DeviceManager.cpp reads
+    it with ParseV2_0 from print). It shows each fan's level from fan_gear, 0-255 per fan in
+    bytes 0, 1 and 2 (DevFan::ParseV1_0); without fan_gear all three read 0."""
+    enclosed = normalize_model(model) in ENCLOSED_MODELS
+    p: dict = {"support_aux_fan": enclosed, "support_chamber_fan": enclosed}
+    if status.get("connected"):
+        gear = 0
+        for shift, fan in zip((0, 8, 16), sorted(FANS)):
+            gear |= _pwm(_num(status.get(FANS[fan][1]), 0)) << shift
+        p["fan_gear"] = gear
+    return p
+
+
+_M106 = re.compile(r"\s*M106\s+P(\d+)\s+S(\d+)\s*", re.IGNORECASE)
+
+
+def fan_command(json_str: str) -> tuple[int, int] | None:
+    """(fan id, speed in %) of a fan popup command, or None. FanControlNew::command_control_fan
+    sends a one-nozzle push's printer (no cfg/fun/aux/stat, so is_enable_np is false) the old
+    protocol, gcode_line "M106 P<id> S<0-255> \\n" (DevFan::command_control_fan), and a
+    two-nozzle one set_fan with fan_index and speed 0-100 (command_control_fan_new)."""
+    try:
+        body = json.loads(json_str).get("print") or {}
+    except (ValueError, AttributeError):
+        return None
+    command = body.get("command")
+    if command == "set_fan":
+        fan, speed = body.get("fan_index"), body.get("speed")
+        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (fan, speed)) or not 0 <= speed <= 100:
+            return None
+        return fan, speed
+    if command == "gcode_line" and isinstance(body.get("param"), str):
+        m = _M106.fullmatch(body["param"])
+        if not m or int(m.group(2)) > 255:
+            return None
+        return int(m.group(1)), round(int(m.group(2)) * 100 / 255)
+    return None
 
 
 MOVE_AXES = ("X", "Y", "Z")
