@@ -216,6 +216,64 @@ class DialectTest(unittest.TestCase):
         self.assertEqual(bd.axis_distance("Z", 1.0, -10.0, False), 10.0)
         self.assertEqual(bd.axis_distance("X", 0.1, 3.0, True), 0.3)  # "%.1f" of value * unit
 
+    def test_lamp_from_bambuddy_status(self):
+        on = json.loads(bd.push_status({"connected": True, "state": "IDLE", "chamber_light": True}, 1))["print"]
+        self.assertEqual(on["lights_report"], [{"node": "chamber_light", "mode": "on"}])
+        off = json.loads(bd.push_status({"connected": True, "state": "IDLE", "chamber_light": False}, 1, dual=True))["print"]
+        self.assertEqual(off["lights_report"], [{"node": "chamber_light", "mode": "off"}])
+        self.assertEqual(off["cfg"], "")  # an empty cfg leaves the lamp to lights_report
+        for st in ({"connected": True, "state": "IDLE"}, {"connected": False, "chamber_light": True}):
+            self.assertNotIn("lights_report", json.loads(bd.push_status(st, 1))["print"])
+
+    def test_speed_from_bambuddy_status(self):
+        p = json.loads(bd.push_status({"connected": True, "state": "RUNNING", "speed_level": 3}, 1))["print"]
+        self.assertEqual((p["spd_lvl"], p["spd_mag"]), (3, 124))
+        p = json.loads(bd.push_status({"connected": True, "state": "RUNNING", "speed_level": 1}, 1, dual=True))["print"]
+        self.assertEqual((p["spd_lvl"], p["spd_mag"]), (1, 50))
+        for st in ({"connected": True, "speed_level": 0}, {"connected": True, "speed_level": None},
+                   {"connected": False, "speed_level": 2}):
+            p = json.loads(bd.push_status(st, 1))["print"]
+            self.assertNotIn("spd_lvl", p)
+            self.assertNotIn("spd_mag", p)
+
+    def test_print_speed_level(self):
+        # MachineObject::command_set_printing_speed
+        msg = '{"print": {"command": "print_speed", "sequence_id": "20001", "param": "4"}}'
+        self.assertEqual(bd.command_of(msg), ("print", "print_speed"))
+        self.assertEqual(bd.print_speed_level(msg), 4)
+        for bad in ('{"print": {"command": "print_speed", "param": "5"}}', '{"print": {"command": "print_speed"}}',
+                    '{"print": {"param": "fast"}}', "[]", "not json"):
+            self.assertEqual(bd.print_speed_level(bad), 0, bad)
+
+    def test_chamber_target_from_bambuddy_status(self):
+        st = {"connected": True, "state": "IDLE", "temperatures": {"chamber": 31.5, "chamber_target": 45}}
+        p = json.loads(bd.push_status(st, 1, dual=True))["print"]
+        self.assertEqual((p["chamber_temper"], p["ctt"]), (31.5, 45.0))
+        self.assertNotIn("ctt", json.loads(bd.push_status({"connected": True, "temperatures": {"chamber": 30}}, 1))["print"])
+
+    def test_temperature_command(self):
+        # MachineObject::command_set_nozzle_new and command_set_chamber
+        nozzle = '{"print": {"sequence_id": "7", "command": "set_nozzle_temp", "extruder_index": 1, "target_temp": 250}}'
+        self.assertEqual(bd.temperature_command(nozzle), ("nozzle", 250, 1))
+        chamber = '{"print": {"sequence_id": "8", "command": "set_ctt", "ctt_val": 0}}'
+        self.assertEqual(bd.temperature_command(chamber), ("chamber", 0, 0))
+        for bad in ('{"print": {"command": "set_nozzle_temp", "extruder_index": 2, "target_temp": 200}}',
+                    '{"print": {"command": "set_nozzle_temp", "extruder_index": 0, "target_temp": -5}}',
+                    '{"print": {"command": "set_nozzle_temp", "extruder_index": 0, "target_temp": "200"}}',
+                    '{"print": {"command": "set_ctt", "ctt_val": true}}',
+                    '{"print": {"command": "set_ctt"}}',
+                    '{"print": {"command": "set_bed_temp", "temp": 60}}', "[]", "not json"):
+            self.assertIsNone(bd.temperature_command(bad), bad)
+
+    def test_led_control(self):
+        # DevLampCtrl.cpp command_set_chamber_light
+        msg = {"system": {"command": "ledctrl", "led_node": "chamber_light", "sequence_id": "20000", "led_mode": "on",
+                          "led_on_time": 500, "led_off_time": 500, "loop_times": 0, "interval_time": 0}}
+        self.assertEqual(bd.command_of(json.dumps(msg)), ("system", "ledctrl"))
+        self.assertEqual(bd.led_control(json.dumps(msg)), ("chamber_light", "on"))
+        self.assertEqual(bd.led_control('{"system": {"command": "ledctrl"}}'), ("", ""))
+        self.assertEqual(bd.led_control("[]"), ("", ""))
+
     def test_queue_options_from_print_dialog(self):
         params = SimpleNamespace(auto_bed_leveling=2, task_bed_leveling=False, auto_flow_cali=1, task_flow_cali=True,
                                  auto_offset_cali=0, task_vibration_cali=False, task_layer_inspect=True,

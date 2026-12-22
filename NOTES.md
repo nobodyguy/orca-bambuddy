@@ -132,7 +132,7 @@ use is not shown. Bambuddy does not pass the sensor on; the plugin sends 1 unles
 255 (nothing loaded). The external spool of a single-nozzle printer is one `vt_tray` object
 (`MachineObject::parse_vt_tray`; two hotends use the `vir_slot` list). Bambuddy keeps it as
 `vt_tray` entry id 254, which the plugin sends with the fields of a `vir_slot` entry; without it
-the Ext slot shows "?". The temperature and AMS controls of the Device tab still answer "not supported".
+the Ext slot shows "?". The AMS controls of the Device tab still answer "not supported".
 
 AMS humidity (both push shapes). Bambu sends two fields per unit and OrcaSlicer reads both as
 strings (`DevFilaSystem.cpp`): `humidity`, a 1-5 index where 5 is driest, and `humidity_raw`, the
@@ -228,6 +228,146 @@ OrcaSlicer asks for X only, `home-axes` would home Z into the print. A failure (
 Control Printer, 400 "Printer not connected") is an error notification, repeated only when the
 reason changes or after 30 s; OrcaSlicer has no other channel for it. Test connection lists a key
 without the flag as a warning.
+
+### How the Device tab's controls reach the agent
+
+Read from the sources of all three tags (2026-12-20). A control reaches a plugin agent by one of
+two routes; both run on the UI thread, inside the plugin's audit context:
+
+1. **A dedicated agent method.** `IPrinterAgent.hpp` has overridable `command_*` methods with a
+   default that builds Bambu JSON and sends it through `send_message_to_printer` (LAN) or
+   `send_message` (cloud). The trampoline (`ORCA_PY_AGENT_OVERRIDE_DEFAULT`) calls the Python
+   method when the class defines it, else the default; an exception becomes -1. The methods, with
+   their Python argument lists:
+   - `command_axis_control(dev_id, axis, unit, input_val, speed, is_core_xy,
+     supports_mqtt_axis_control, sequence_id, lan_mode)`: X/Y pad, Z and E buttons
+   - `command_go_home(dev_id, is_printing, supports_mqtt_homing, sequence_id, lan_mode)`
+   - `command_set_bed(dev_id, temp, supports_mqtt_bed_ctrl, sequence_id, lan_mode)`
+   - `command_set_nozzle(dev_id, temp, sequence_id, lan_mode)` (one-nozzle path;
+     `MachineObject::command_set_nozzle_new` publishes `set_nozzle_temp` with `extruder_index`)
+   - `command_xyz_abs`, `command_auto_leveling` (`dev_id, sequence_id, lan_mode`)
+   - `command_ams_refresh_rfid`, `command_ams_calibrate`, `command_ams_select_tray`,
+     `command_start_camera` (default: -7010)
+
+   `MachineObject` passes the result to `command_with_dialog`.
+2. **A raw Bambu message.** Everything else is JSON built by `MachineObject` or a `DeviceCore`
+   class and sent with `publish_json` → `local_publish_json` → `send_message_to_printer` (cloud
+   devices: `send_message`); the plugin sees it in `Service.agent_command`. Commands seen:
+   `print.pause`, `print.resume`, `print.stop` (`param` ""), `print.print_speed` (`param` level),
+   `print.print_option`, `print.set_ctt` (chamber), `print.set_fan` or a `M106 P<fan> S<val>`
+   `gcode_line` (`DevFan.cpp`), `print.ams_change_filament`, `print.ams_filament_drying`,
+   `print.ams_reset`, `system.ledctrl` (Lamp). The status queries `info.get_version`,
+   `pushing.pushall` and `system.get_access_code` take this route too.
+
+Both routes treat -7010 (`ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`) and -7020
+(`ORCA_NETWORK_ERR_CAP_NOT_AVAILABLE`) alike: `show_unsupported_dlg` shows "This control is not
+supported on this printer." (-7020: "...not configured with the hardware this control needs"),
+at most one dialog at a time. Any other code shows nothing, so an agent that answers 0 at once
+and fails later has to say so itself (the plugin: a notification). Nothing reports the result back
+to the control; the Device tab shows the printer's state only from the next `push_status` the
+agent sends through the `local_message` callback (`set_on_local_message_fn`).
+
+Bambuddy 1.2.5.7 controls that could serve the other buttons (`routes/printers.py`, all
+`printers:control`, i.e. the key's "Control Printer"; parameters are query parameters):
+`print/pause`, `print/resume`, `print/stop`, `print-speed?mode=` (1 silent, 2 standard, ...),
+`temperature/nozzle?target=&nozzle=` (0-320, nozzle 0/1), `temperature/bed?target=` (0-140),
+`temperature/chamber?target=`, `fan-speed?fan=&speed=` (part, aux, aux2..., 0-100 %),
+`select-extruder?extruder=`, `airduct-mode?mode=`, `chamber-light?on=`, `xy-jog?x=&y=`,
+`bed-jog?distance=`, `extruder-jog?distance=`, `home-axes`, `hms/clear`, `print/skip-objects`,
+`ams/load?tray_id=&extruder_id=`, `ams/unload`, `print-options`, `calibration`. There is no route
+for arbitrary G-code.
+
+### Device tab Lamp switch
+
+Read from the sources of all three tags; `StatusPanel::on_lamp_switch`, `DevLamp.cpp`,
+`DevLampCtrl.cpp` and the `lights_report` parser are the same in each:
+
+- The switch calls `DevLamp::CtrlSetChamberLight`, which publishes two messages through
+  `publish_json`, so `send_message_to_printer` gets them:
+  `{"system": {"command": "ledctrl", "led_node": "chamber_light"|"chamber_light2", "led_mode":
+  "on"|"off", ...}}`. `publish_json` shows "This control is not supported on this printer." for
+  -7010; before this change every click did.
+- The switch's state comes from `print.lights_report` (node `chamber_light`, mode `on`/`off`), or
+  from bit 7 of `print.cfg`, but `cfg` is read only when it is not empty (`parse_new_info`), and the
+  two-nozzle push sends it empty. After a click the switch keeps its value for 5 Device tab updates
+  (`COMMAND_TIMEOUT`), then follows the status. The switch is enabled when connected, also while
+  printing; switching off during a print with AI monitoring asks first (`HasLampCloseRecheck`).
+
+Bambuddy 1.2.5.7: `POST /printers/{id}/chamber-light?on=` (`printers:control`, the key's
+`can_control_printer` / "Control Printer") sends `ledctrl` for both `chamber_light` and
+`chamber_light2` (`bambu_mqtt.set_chamber_light`). The status has `chamber_light` (bool), taken
+from the printer's `lights_report`.
+
+So `Service.agent_command` answers `chamber_light` on/off with one request on the device thread,
+`chamber_light2` with 0 and no request, and other nodes and modes (`flashing`) with -7010. Every
+push carries `lights_report` from `chamber_light` while the printer is connected. Bambuddy knows the
+new state only after the printer has reported it, which can take longer than the switch's hold, so
+after a successful request the push reports the requested state until Bambuddy's status agrees, at
+most `CONTROL_HOLD_S` (10 s), and the next push goes out at once (shared with the speed level and
+the temperatures: `Service._hold_requested` / `_with_requested`). A failure (403 without Control
+Printer, 400 "Printer not connected") is an error notification, repeated only when the reason
+changes or after 30 s. Test connection lists a key without the flag as a warning.
+
+### Device tab temperatures
+
+Read from the sources of all three tags; `StatusPanel::on_set_bed_temp` / `on_set_nozzle_temp` /
+`on_set_chamber_temp`, the `MachineObject` commands, `IPrinterAgent.hpp` and `DevChamber.cpp` are
+the same in each. A target is sent when the field loses focus or on Enter; OrcaSlicer clamps it to
+the field's maximum and holds the field for 5 updates (`COMMAND_TIMEOUT`).
+
+- Bed: agent method `command_set_bed(dev_id, temp, supports_mqtt_bed_ctrl, sequence_id,
+  lan_mode)`. The default sends `set_bed_temp` (`fun` bit 39) or `gcode_line` `M140 S<t>`.
+- One nozzle (`TEMP_OF_NORMAL_TYPE`): agent method `command_set_nozzle(dev_id, temp, sequence_id,
+  lan_mode)`; the default sends `gcode_line` `M104 S<t>`.
+- Two nozzles: raw `{"print": {"command": "set_nozzle_temp", "extruder_index": 0|1,
+  "target_temp": t}}` (`command_set_nozzle_new`; 0 = `MAIN_EXTRUDER_ID`, the right hotend).
+- Chamber: raw `{"print": {"command": "set_ctt", "ctt_val": t}}` (`command_set_chamber`). The field
+  is editable only when the printer profile has `support_chamber_temp_edit` (`DevConfig`, read from
+  the model's JSON, not from the push). Going over `support_chamber_temp_switch_heating` asks first.
+  The target shown comes from `print.ctt` (V1) or `device.ctc.info.temp` bits 16-31 (V2).
+
+Bambuddy 1.2.5.7 (all `printers:control`): `POST /printers/{id}/temperature/nozzle?target=&nozzle=`
+(0-320; nozzle 0 = right or only, 1 = left; sends `M104 T<n> S<t>` and tracks the left target
+itself), `temperature/bed?target=` (0-140), `temperature/chamber?target=` (0-65; 400 unless the
+model has a chamber heater: H2C, H2D, H2D Pro, H2S, X2D). Out of range is a 422 with FastAPI's
+message. The status has `chamber_target` next to the other targets.
+
+So the agent overrides `command_set_bed` and `command_set_nozzle` (as for the axis methods, see
+"Device tab moves and homing") and `Service.agent_command` takes `set_nozzle_temp` and `set_ctt`;
+all go to `Service.agent_temperature`, one request on the device thread, answer 0. The push now
+carries `ctt` from `chamber_target`. The requested target is held like the Lamp's state, under the
+status path it shows up at (`temperatures.bed_target`, `nozzle_target`, `nozzle_2_target` for the
+right hotend of a two-nozzle printer, `chamber_target`).
+
+### Device tab speed level
+
+Read from the sources of all three tags; `StatusPanel::on_switch_speed`,
+`MachineObject::command_set_printing_speed` and `DevPrintOptionsParser::Parse` are the same in each:
+
+- The speed button opens a popup with Silent, Standard, Sport, Ludicrous (`DevDefs.h`
+  `DevPrintingSpeedLevel` 1-4). Picking one publishes `{"print": {"command": "print_speed",
+  "param": "1".."4", "sequence_id": ...}}` through `publish_json`, so `send_message_to_printer`
+  gets it. The popup ignores clicks unless `is_in_printing()` ("This only takes effect during
+  printing"); the button is enabled whenever the printer is connected.
+- The button's label is `print.spd_mag` as "N%" (`printing_speed_mag`, default 100). The popup
+  preselects `print.spd_lvl`. `DevPrintOptionsParser::Parse` reads `spd_lvl` and then, whenever
+  `cfg` is present, overwrites the level with `cfg` bits 8-10; an empty `cfg` (the two-nozzle
+  push, see `dual_fields`) throws inside `DevUtil::get_flag_bits` and gives 0, so the two-nozzle
+  popup preselects Standard. A non-empty `cfg` is not an option: `parse_new_info` would then also
+  set the AMS settings, camera, AI monitoring, door check and Lamp from its other bits.
+- After a pick the button keeps its label for 5 updates (`COMMAND_TIMEOUT`), then follows the
+  status.
+
+Bambuddy 1.2.5.7: `POST /printers/{id}/print-speed?mode=1..4` (`printers:control`) sends the
+same `print_speed` to the printer (`bambu_mqtt.set_print_speed`), refuses other levels (500) and
+answers 400 when the printer is not connected. It does not check that a print is running. The
+status has `speed_level` (the printer's `spd_lvl`, default 2) but no `spd_mag`; the percentages
+50/100/124/166 are the ones Bambuddy's printer card shows.
+
+So `Service.agent_command` answers `print_speed` 1-4 with one request on the device thread (and
+0 at once) and anything else with -7010. The push carries `spd_lvl` and `spd_mag` (from
+`SPEED_MAGNITUDES`) while the printer is connected; after a successful request the requested level
+is held like the Lamp's state. Failures are reported as for the Lamp.
 
 ### Agent not started at startup (2.5.0-alpha)
 
@@ -413,6 +553,9 @@ so the plugin is not presented as an official product of either.
 | `DELETE /library/files/{id}` | library:delete (Manage Library) | drop a just-uploaded duplicate |
 | `POST /queue/` | queue:create (Manage Queue) | queue item: `library_file_id`, `printer_id` or `target_model`, `manual_start`, `plate_id`, print options, `ams_mapping` |
 | `GET /queue/{id}` | queue:read (Read Status) | milestones: pending / printing / completed / failed / cancelled / skipped |
+| `POST /printers/{id}/chamber-light?on=` | printers:control (Control Printer) | Device tab Lamp switch (both chamber lights) |
+| `POST /printers/{id}/print-speed?mode=` | printers:control (Control Printer) | Device tab speed level (1-4) |
+| `POST /printers/{id}/temperature/{nozzle,bed,chamber}?target=` | printers:control (Control Printer) | Device tab temperature targets (`&nozzle=0/1`) |
 | `POST /printers/{id}/xy-jog?x=&y=` | printers:control (Control Printer) | Device tab X/Y moves |
 | `POST /printers/{id}/bed-jog?distance=` | printers:control | Device tab Z moves (G-code Z, unchanged) |
 | `POST /printers/{id}/home-axes` | printers:control | Device tab home button (full `G28`) |
@@ -533,7 +676,7 @@ On the wire it is checked by the unit tests only; there was no real proxy to tes
 
 ## Verification log
 
-Automated (`python3 -m unittest discover -s tests`): 173 tests, 5 of them live tests that skip
+Automated (`python3 -m unittest discover -s tests`): 202 tests, 5 of them live tests that skip
 without `BAMBUDDY_TEST_URL`. They cover:
 - the REST client against a scripted HTTP server: headers, every error class including Cloudflare
   redirect, 403 and 413, timeouts, refused connections, multipart streaming, cancel, camera token
@@ -700,3 +843,33 @@ Unit-tested (11 tests): the distance rule for CoreXY and bed-slingers, the three
 query strings, click order on the device thread, E not supported, no homing while paused, a 403
 without Control Printer reported once per streak, the agent overrides with OrcaSlicer's argument
 lists. Checked by the user in OrcaSlicer on a P1S: works.
+
+Device tab Lamp switch (2026-12-20). Read from the OrcaSlicer sources at `v2.5.0-alpha`,
+`v2.5.0-beta` and `v2.5.0-rc` (GitHub) and Bambuddy `v1.2.5.7`; see "Device tab Lamp switch".
+Unit-tested (12 tests): the route and its query, the 403 without Control Printer, the
+connection-report warning, `lights_report` in one- and two-nozzle pushes, the `ledctrl` parse, one
+request per click, other lights and effects not supported, the requested state held until Bambuddy
+agrees or 10 s pass, one notification per failure streak. Checked by the user in OrcaSlicer on a
+P1S: works.
+
+Device tab speed level (2026-12-20). Read from the OrcaSlicer sources at `v2.5.0-alpha`,
+`v2.5.0-beta` and `v2.5.0-rc` (GitHub) and Bambuddy `v1.2.5.7`; see "Device tab speed level".
+Unit-tested: the route and its query, `spd_lvl`/`spd_mag` in one- and two-nozzle pushes and their
+absence without a level or connection, the `print_speed` parse, one request per pick, levels outside
+1-4 not supported, the requested level held until Bambuddy agrees, the light and speed holds
+expiring independently, the 403 without Control Printer. Checked by the user in OrcaSlicer on a P1S:
+works.
+
+Device tab temperatures (2026-12-20), reported by the user: the values showed, but setting them did
+nothing. Read from the OrcaSlicer sources at `v2.5.0-alpha`, `v2.5.0-beta` and `v2.5.0-rc` (GitHub)
+and Bambuddy `v1.2.5.7`; see "Device tab temperatures". Unit-tested: the three routes and their
+queries, Bambuddy's 422 message, `ctt` in the push, the `set_nozzle_temp` / `set_ctt` parse, bed,
+nozzle and chamber requests, both hotends of an H2D with their held targets in `device.extruder`, a
+held bed target that leaves the last known status unchanged, the agent overrides never raising.
+Checked by the user in OrcaSlicer on a P1S: works. The chamber target and the two-nozzle
+`set_nozzle_temp` are unit-tested only (a P1S has neither).
+
+Merge of the move/home branch with the Lamp, speed and temperature work (2026-12-20): moving and
+homing now go through the shared `Service._submit_control` / `_control` (its own copy, `_motion` and
+`motion_error`, is gone), so their notifications read "could not move X by +10 mm (*printer*): …"
+like the other controls. 195 tests. Checked by the user in OrcaSlicer on a P1S.

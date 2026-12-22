@@ -3,8 +3,8 @@
 Verified against OrcaSlicer v2.5.0-alpha (git 3880f2c, 2026-10-16): src/slic3r/plugin/*,
 the printerAgent and pages capability bindings, and plugin/host/PluginHostUi.cpp; the
 permission model also against v2.5.0-beta, and the camera against IPrinterAgent.hpp and
-MediaPlayCtrl.cpp of all three, and the Device tab moves against IPrinterAgent.hpp and
-StatusPanel.cpp of all three. v2.5.0-rc (af2ffb8c) has the beta's plugin sources unchanged.
+MediaPlayCtrl.cpp of all three, and the Device tab moves and temperatures against
+IPrinterAgent.hpp and StatusPanel.cpp of all three. v2.5.0-rc (af2ffb8c) has the beta's plugin sources unchanged.
 The plugin API is alpha; keep calls to it in this file.
 """
 
@@ -451,6 +451,24 @@ class BambuddyAgent(orca.printer_agent.PrinterAgentBase):
             return self.service.agent_home(dev_id, bool(is_printing))
         except Exception:  # noqa: BLE001
             log.exception("command_go_home failed")
+            return bd.ERR_FAILED
+
+    # -- Device tab bed and nozzle targets (StatusPanel on_set_bed_temp / on_set_nozzle_temp,
+    # UI thread). OrcaSlicer's default (IPrinterAgent.hpp) would send M140 / M104 as gcode_line
+    # messages; Bambuddy has no G-code route, but temperature routes. A two-nozzle printer's
+    # nozzles and the chamber come as raw messages instead (Service.agent_command).
+    def command_set_bed(self, dev_id, temp, supports_mqtt_bed_ctrl, sequence_id, lan_mode):
+        try:
+            return self.service.agent_temperature(dev_id, "bed", temp)
+        except Exception:  # noqa: BLE001 - an exception would reach OrcaSlicer's UI thread
+            log.exception("command_set_bed failed")
+            return bd.ERR_FAILED
+
+    def command_set_nozzle(self, dev_id, temp, sequence_id, lan_mode):
+        try:
+            return self.service.agent_temperature(dev_id, "nozzle", temp)
+        except Exception:  # noqa: BLE001
+            log.exception("command_set_nozzle failed")
             return bd.ERR_FAILED
 
     def send_message(self, dev_id, json_str, qos, flag):

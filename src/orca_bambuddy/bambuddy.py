@@ -35,7 +35,8 @@ REQUIRED_PERMISSIONS = {
     "camera:view": ("can_read_status", "show the camera"),
     "library:upload": ("can_manage_library", "upload files"),
     "queue:create": ("can_queue", "queue and start prints"),
-    "printers:control": ("can_control_printer", "move and home the print head from the Device tab"),
+    "printers:control": ("can_control_printer", "set temperatures, the light and the print speed, and move "
+                         "and home the print head from the Device tab"),
 }
 # How Bambuddy's Settings > API Keys dialog labels each flag.
 SCOPE_LABELS = {
@@ -603,7 +604,28 @@ class BambuddyClient:
             raise BambuddyError("bad_url", f"Bambuddy did not answer with a camera stream (got {ctype or 'no content type'}).")
         return resp
 
-    # ---- motion (printers:control, the key's "Control Printer") ---------------
+    # ---- printer control (printers:control, the key's "Control Printer") ------
+
+    def set_chamber_light(self, printer_id: int, on: bool) -> dict:
+        """Switch the chamber light. Bambuddy sends ledctrl for both chamber_light and
+        chamber_light2 (bambu_mqtt.set_chamber_light; the H2D has two)."""
+        return self._json("POST", f"/printers/{int(printer_id)}/chamber-light", params={"on": "true" if on else "false"})
+
+    def set_print_speed(self, printer_id: int, level: int) -> dict:
+        """Set the speed level: 1 silent, 2 standard, 3 sport, 4 ludicrous. Bambuddy sends
+        print_speed to the printer (bambu_mqtt.set_print_speed) and refuses other levels."""
+        return self._json("POST", f"/printers/{int(printer_id)}/print-speed", params={"mode": str(int(level))})
+
+    def set_temperature(self, printer_id: int, heater: str, target: int, nozzle: int = 0) -> dict:
+        """Set a target temperature; 0 turns the heater off. ``heater`` is nozzle (0-320 °C;
+        nozzle 0 is the right or only one, 1 the left), bed (0-140) or chamber (0-65, only
+        models with a chamber heater; Bambuddy answers 400 for the others)."""
+        params = {"target": str(int(target))}
+        if heater == "nozzle":
+            params["nozzle"] = str(int(nozzle))
+        return self._json("POST", f"/printers/{int(printer_id)}/temperature/{heater}", params=params)
+
+    # Motion.
     # Bambuddy sends each as G91 / G1 ... / G90 over MQTT (routes/printers.py). Nothing
     # clamps the move: the printer firmware ignores soft endstops for G-code over MQTT.
 

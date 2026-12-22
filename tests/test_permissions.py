@@ -187,6 +187,19 @@ class LoadTimeRequestTest(unittest.TestCase):
         self.assertEqual(agent.command_axis_control("bambuddy-1", "X", 1.0, 1.0, 3000, True, False, 9, True), -1)
         self.assertEqual(agent.command_go_home("bambuddy-1", False, False, 10, True), -1)
 
+    def test_agent_temperatures_go_to_the_service_and_never_raise(self):
+        # IPrinterAgent.hpp command_set_bed / command_set_nozzle, as the trampoline calls them
+        _, module_file = self.install()
+        agent = self.adapter_at(module_file).BambuddyAgent()
+        calls = []
+        agent.service = types.SimpleNamespace(agent_temperature=lambda *a: calls.append(a) or 0)
+        self.assertEqual(agent.command_set_bed("dev", 60, False, 12, True), 0)
+        self.assertEqual(agent.command_set_nozzle("dev", 220, 13, True), 0)
+        self.assertEqual(calls, [("dev", "bed", 60), ("dev", "nozzle", 220)])
+        agent.service = types.SimpleNamespace(agent_temperature=lambda *a: 1 / 0)
+        self.assertEqual(agent.command_set_bed("dev", 60, False, 14, True), -1)
+        self.assertEqual(agent.command_set_nozzle("dev", 220, 15, True), -1)
+
     def test_alpha_signature_means_unaudited_threads(self):
         def alpha(fs_read=()):  # 2.5.0-alpha: fs_read only
             raise AssertionError("not reached")

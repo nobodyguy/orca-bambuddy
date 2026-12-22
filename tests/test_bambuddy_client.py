@@ -302,6 +302,48 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(e.exception.kind, "permission")
         self.assertIn("can_control_printer", e.exception.message)
 
+    # -- printer control --
+
+    def test_chamber_light_request(self):
+        c = self.client()
+        c.set_chamber_light(1, True)
+        c.set_chamber_light(1, False)
+        reqs = self.server.requests[-2:]
+        self.assertEqual([(r["method"], r["path"]) for r in reqs], [
+            ("POST", "/api/v1/printers/1/chamber-light?on=true"), ("POST", "/api/v1/printers/1/chamber-light?on=false")])
+        self.assertTrue(all(r["headers"]["X-API-Key"] == KEY for r in reqs))
+
+    def test_chamber_light_without_control_permission(self):
+        self.server.route("POST", "/api/v1/printers/1/chamber-light", status=403,
+                          body={"detail": "API key does not have 'can_control_printer' permission"})
+        with self.assertRaises(BambuddyError) as e:
+            self.client().set_chamber_light(1, True)
+        self.assertEqual(e.exception.kind, "permission")
+        self.assertIn("can_control_printer", e.exception.message)
+
+    def test_print_speed_request(self):
+        self.client().set_print_speed(1, 4)
+        r = self.server.requests[-1]
+        self.assertEqual((r["method"], r["path"]), ("POST", "/api/v1/printers/1/print-speed?mode=4"))
+        self.assertEqual(r["headers"]["X-API-Key"], KEY)
+
+    def test_temperature_requests(self):
+        c = self.client()
+        c.set_temperature(1, "nozzle", 220, nozzle=1)
+        c.set_temperature(1, "bed", 60)
+        c.set_temperature(1, "chamber", 0)
+        self.assertEqual([(r["method"], r["path"]) for r in self.server.requests[-3:]], [
+            ("POST", "/api/v1/printers/1/temperature/nozzle?target=220&nozzle=1"),
+            ("POST", "/api/v1/printers/1/temperature/bed?target=60"),
+            ("POST", "/api/v1/printers/1/temperature/chamber?target=0")])
+
+    def test_temperature_out_of_range(self):
+        self.server.route("POST", "/api/v1/printers/1/temperature/bed", status=422, body={"detail": [
+            {"type": "less_than_equal", "loc": ["query", "target"], "msg": "Input should be less than or equal to 140"}]})
+        with self.assertRaises(BambuddyError) as e:
+            self.client().set_temperature(1, "bed", 150)
+        self.assertIn("less than or equal to 140", e.exception.message)
+
     # -- Test connection report --
 
     def test_connection_report_all_good(self):

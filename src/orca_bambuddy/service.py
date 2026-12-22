@@ -79,8 +79,13 @@ RESTART_FOR_NETWORK = (
     "OrcaSlicer has not allowed the plugin to connect to {host} yet. Restart OrcaSlicer and "
     "answer Yes when it asks for network access to {host}."
 )
-# A failed Device tab move is reported once, not for every click that follows it.
-MOTION_REPEAT_S = 30
+# A failed Device tab control is reported once, not for every click that follows it.
+CONTROL_REPEAT_S = 30
+# OrcaSlicer holds the Lamp switch, the speed button and a temperature target for 5 Device tab
+# updates after a change (StatusPanel COMMAND_TIMEOUT), then follows the status. Bambuddy reports
+# the new state only after the printer did, so the requested state is reported until then, at
+# most this long.
+CONTROL_HOLD_S = 10
 HOME_WHILE_PAUSED = (
     "Bambuddy: homing is not available while a print is paused. OrcaSlicer would home only X, "
     "but Bambuddy always homes every axis, which could run into the print."
@@ -965,6 +970,7 @@ class Service:
         # Sticky: an offline status must not turn a two-hotend printer into a one-hotend one.
         a.dual[dev] = a.dual.get(dev, False) or bd.is_dual(printer, status)
         a.sequence += 1
+        status = self._with_requested(dev, status)
         a.emit("local_message", dev, bd.push_status(status, a.sequence, a.dual[dev]))
 
     def _status_failed(self, dev: str, printer: dict, e: BambuddyError) -> dict:
@@ -982,7 +988,8 @@ class Service:
         return {"connected": False}
 
     def agent_command(self, dev: str, json_str: str) -> int:
-        """send_message*(): answer the queries the device layer needs; no printer control yet."""
+        """send_message*(): answer the queries the device layer needs, the Lamp switch, the
+        speed level, and the nozzle (two-nozzle printers) and chamber targets."""
         section, command = bd.command_of(json_str)
         if section == "info" and command == "get_version":
             self.submit_device(lambda: self.agent.emit("local_message", dev, bd.version_info(self.server_version or "?")))
@@ -993,24 +1000,57 @@ class Service:
         if section == "pushing" or (section == "print" and command in ("push_status", "pushall")):
             self.agent.next_push = 0.0
             return bd.OK
-        # Pause/resume/stop, temperatures, AMS and camera commands are phase 2. The Device
-        # tab's moves and homing arrive as agent_move/agent_home instead (orca_adapter).
+        if section == "system" and command == "ledctrl":
+            return self.agent_light(dev, *bd.led_control(json_str))
+        if section == "print" and command == "print_speed":
+            return self.agent_speed(dev, bd.print_speed_level(json_str))
+        if section == "print" and command in ("set_nozzle_temp", "set_ctt"):
+            parsed = bd.temperature_command(json_str)
+            return self.agent_temperature(dev, *parsed) if parsed else bd.ERR_NOT_SUPPORTED
+        # Pause/resume/stop, AMS and camera commands are phase 2. The Device tab's moves,
+        # homing, and bed and one-nozzle targets arrive as agent methods (orca_adapter).
         return bd.ERR_NOT_SUPPORTED
 
-    # ---- Device tab motion controls -------------------------------------------
+    # ---- Device tab controls ----------------------------------------------------
+
+    def agent_light(self, dev: str, node: str, mode: str) -> int:
+        """The Lamp switch, on the UI thread: ledctrl for chamber_light, then chamber_light2.
+        Bambuddy's chamber-light route switches both, so the second needs no request."""
+        if node == "chamber_light2" and mode in ("on", "off"):
+            return bd.OK
+        if node != "chamber_light" or mode not in ("on", "off"):
+            return bd.ERR_NOT_SUPPORTED  # other lights and effects (flashing)
+        on = mode == "on"
+
+        def call(client: BambuddyClient, printer_id: int) -> None:
+            client.set_chamber_light(printer_id, on)
+            self._hold_requested(dev, "chamber_light", on)
+
+        return self._submit_control(dev, f"turn the light {mode}", call)
+
+    def agent_speed(self, dev: str, level: int) -> int:
+        """The speed popup, on the UI thread (StatusPanel on_switch_speed). OrcaSlicer lets the
+        user pick a level only while printing; Bambuddy sends any level to the printer."""
+        if level not in bd.SPEED_MAGNITUDES:
+            return bd.ERR_NOT_SUPPORTED
+
+        def call(client: BambuddyClient, printer_id: int) -> None:
+            client.set_print_speed(printer_id, level)
+            self._hold_requested(dev, "speed_level", level)
+
+        return self._submit_control(dev, f"set the speed to {bd.SPEED_MAGNITUDES[level]} %", call)
 
     def agent_move(self, dev: str, axis: str, distance: float) -> int:
         """command_axis_control(), on the UI thread: move X or Y, or change the nozzle-bed gap
-        (Z), by a relative G-code distance in mm. The request runs on the device thread, and a
-        failure becomes a notification: OrcaSlicer shows nothing for these commands."""
+        (Z), by a relative G-code distance in mm."""
         if axis not in bd.MOVE_AXES:
             return bd.ERR_NOT_SUPPORTED  # "E": the extruder buttons
         if not distance:
             return bd.OK
         what = f"move {axis} by {distance:+g} mm"
         if axis == "Z":
-            return self._submit_motion(dev, what, lambda client, pid: client.bed_jog(pid, distance))
-        return self._submit_motion(dev, what, lambda client, pid: client.xy_jog(pid, **{axis.lower(): distance}))
+            return self._submit_control(dev, what, lambda client, pid: client.bed_jog(pid, distance))
+        return self._submit_control(dev, what, lambda client, pid: client.xy_jog(pid, **{axis.lower(): distance}))
 
     def agent_home(self, dev: str, printing: bool) -> int:
         """command_go_home(), on the UI thread. OrcaSlicer enables homing while idle or paused
@@ -1019,17 +1059,19 @@ class Service:
         if printing:
             self.host.notify("warning", HOME_WHILE_PAUSED)
             return bd.ERR_FAILED
-        return self._submit_motion(dev, "home the axes", lambda client, pid: client.home_axes(pid))
+        return self._submit_control(dev, "home the axes", lambda client, pid: client.home_axes(pid))
 
-    def _submit_motion(self, dev: str, what: str, call) -> int:
+    def _submit_control(self, dev: str, what: str, call) -> int:
+        """Run ``call(client, printer_id)`` on the device thread, never on the UI thread, in
+        click order. OrcaSlicer shows nothing for these commands, so the answer is 0 and a
+        failure becomes a notification."""
         if not self.started:
             self.host.notify("error", "Bambuddy: " + NO_THREADS)
             return bd.ERR_FAILED
-        self.submit_device(self._motion, dev, what, call)
+        self.submit_device(self._control, dev, what, call)
         return bd.OK
 
-    def _motion(self, dev: str, what: str, call) -> None:
-        """On the device thread, so moves run in click order and never on the UI thread."""
+    def _control(self, dev: str, what: str, call) -> None:
         client = self.client
         try:
             if client is None:
@@ -1042,14 +1084,63 @@ class Service:
             reason = e.message
             if e.kind == "permission":
                 reason += " " + CONTROL_PERMISSION
-            log.warning("Could not %s on %s: %s", what, dev, reason)
+            log.warning("Could not %s (%s): %s", what, dev, reason)
             a, now = self.agent, time.monotonic()
-            if a.motion_error is None or a.motion_error[0] != reason or now - a.motion_error[1] > MOTION_REPEAT_S:
-                self.host.notify("error", f"Bambuddy: could not {what} on {self.printer_name(dev)}: {reason}")
-            a.motion_error = (reason, now)
+            if a.control_error is None or a.control_error[0] != reason or now - a.control_error[1] > CONTROL_REPEAT_S:
+                self.host.notify("error", f"Bambuddy: could not {what} ({self.printer_name(dev)}): {reason}")
+            a.control_error = (reason, now)
             return
-        log.info("%s on %s", what, dev)
-        self.agent.motion_error = None
+        log.info("%s (%s)", what.capitalize(), dev)
+        self.agent.control_error = None
+
+    def agent_temperature(self, dev: str, heater: str, target: int, nozzle: int = 0) -> int:
+        """A target typed into the Device tab: bed, nozzle (0 right or only, 1 left) or chamber.
+        Bambuddy checks the range and answers 400 for a chamber without heater."""
+        if heater not in ("bed", "nozzle", "chamber") or isinstance(target, bool) or not isinstance(target, int):
+            return bd.ERR_NOT_SUPPORTED
+        if target < 0 or nozzle not in (0, 1):
+            return bd.ERR_NOT_SUPPORTED
+        # Bambuddy's status names the right hotend of a two-nozzle printer nozzle_2 (bambu_dialect._extruder).
+        key = {"bed": "bed_target", "chamber": "chamber_target"}.get(heater) or (
+            "nozzle_2_target" if nozzle == 0 and self.agent.dual.get(dev) else "nozzle_target"
+        )
+        name = heater if heater != "nozzle" or not self.agent.dual.get(dev) else ("right", "left")[nozzle] + " nozzle"
+
+        def call(client: BambuddyClient, printer_id: int) -> None:
+            client.set_temperature(printer_id, heater, target, nozzle)
+            self._hold_requested(dev, ("temperatures", key), target)
+
+        return self._submit_control(dev, f"set the {name} to {target} °C", call)
+
+    def _hold_requested(self, dev: str, key, value) -> None:
+        """Report the status field ``key`` (a name, or a path such as ("temperatures",
+        "bed_target")) as ``value`` until Bambuddy does, and push at once."""
+        self.agent.requested.setdefault(dev, {})[key] = (value, time.monotonic() + CONTROL_HOLD_S)
+        self.agent.next_push = 0.0
+
+    def _with_requested(self, dev: str, status: dict) -> dict:
+        """The status with each control as last set, until Bambuddy reports it so or the hold
+        ends. Only a connected status: an offline one must stay offline."""
+        held = self.agent.requested.get(dev)
+        if not held or not status.get("connected"):
+            return status
+        now, out = time.monotonic(), dict(status)
+        for key, (value, until) in list(held.items()):
+            path = key if isinstance(key, tuple) else (key,)
+            parent = status
+            for name in path[:-1]:
+                parent = parent.get(name) if isinstance(parent, dict) else None
+            if (isinstance(parent, dict) and parent.get(path[-1]) == value) or now > until:
+                del held[key]
+                continue
+            node = out
+            for name in path[:-1]:  # copy each level: the status is also the last known one
+                node[name] = dict(node.get(name) or {})
+                node = node[name]
+            node[path[-1]] = value
+        if not held:
+            del self.agent.requested[dev]
+        return out
 
     # ---- Device tab camera ------------------------------------------------------
 
@@ -1221,7 +1312,8 @@ class AgentState:
     dual: dict = field(default_factory=dict)  # dev_id -> printer has two hotends
     failing_since: float | None = None  # status requests of the connected printer failing since
     failure_reported: bool = False
-    motion_error: tuple | None = None  # (reason, monotonic time) of the last failed move or home
+    control_error: tuple | None = None  # (reason, monotonic time) of the last failed control
+    requested: dict = field(default_factory=dict)  # dev_id -> {status key: (value, until monotonic time)}
 
     def emit(self, key: str, *args) -> None:
         fn = self.callbacks.get(key)
