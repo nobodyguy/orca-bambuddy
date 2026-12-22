@@ -3,7 +3,8 @@
 Verified against OrcaSlicer v2.5.0-alpha (git 3880f2c, 2026-10-16): src/slic3r/plugin/*,
 the printerAgent and pages capability bindings, and plugin/host/PluginHostUi.cpp; the
 permission model also against v2.5.0-beta, and the camera against IPrinterAgent.hpp and
-MediaPlayCtrl.cpp of all three. v2.5.0-rc (af2ffb8c) has the beta's plugin sources unchanged.
+MediaPlayCtrl.cpp of all three, and the Device tab moves against IPrinterAgent.hpp and
+StatusPanel.cpp of all three. v2.5.0-rc (af2ffb8c) has the beta's plugin sources unchanged.
 The plugin API is alpha; keep calls to it in this file.
 """
 
@@ -433,6 +434,24 @@ class BambuddyAgent(orca.printer_agent.PrinterAgentBase):
         except Exception:  # noqa: BLE001 - called every second; an empty URL disables the camera
             log.debug("get_camera_url failed", exc_info=True)
             return ""
+
+    # -- Device tab moves and homing (StatusPanel on_axis_ctrl_*, UI thread). OrcaSlicer's
+    # default (IPrinterAgent.hpp) would send them as gcode_line messages; Bambuddy has no
+    # G-code route, but jog and home routes. The same on 2.5.0-alpha, -beta and -rc.
+    def command_axis_control(self, dev_id, axis, unit, input_val, speed, is_core_xy,
+                             supports_mqtt_axis_control, sequence_id, lan_mode):
+        try:
+            return self.service.agent_move(dev_id, axis, bd.axis_distance(axis, unit, input_val, is_core_xy))
+        except Exception:  # noqa: BLE001 - an exception would reach OrcaSlicer's UI thread
+            log.exception("command_axis_control failed")
+            return bd.ERR_FAILED
+
+    def command_go_home(self, dev_id, is_printing, supports_mqtt_homing, sequence_id, lan_mode):
+        try:
+            return self.service.agent_home(dev_id, bool(is_printing))
+        except Exception:  # noqa: BLE001
+            log.exception("command_go_home failed")
+            return bd.ERR_FAILED
 
     def send_message(self, dev_id, json_str, qos, flag):
         return self.service.agent_command(dev_id, json_str)

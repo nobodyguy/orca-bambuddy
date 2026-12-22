@@ -205,6 +205,17 @@ class DialectTest(unittest.TestCase):
         self.assertEqual(bd.command_of('{"print": {"command": "pause", "sequence_id": "1"}}'), ("print", "pause"))
         self.assertEqual(bd.command_of("not json"), ("", ""))
 
+    def test_axis_distance_as_orcaslicer_computes_it(self):
+        # StatusPanel: X+10 is ("X", 1.0, 10), "bed up 10" is ("Z", 1.0, -10).
+        self.assertEqual(bd.axis_distance("X", 1.0, 10.0, True), 10.0)
+        self.assertEqual(bd.axis_distance("Y", 1.0, 10.0, True), 10.0)
+        self.assertEqual(bd.axis_distance("Z", 1.0, -10.0, True), -10.0)
+        # Not CoreXY (A1, A1 mini): Y and Z inverted, X not.
+        self.assertEqual(bd.axis_distance("X", 1.0, -1.0, False), -1.0)
+        self.assertEqual(bd.axis_distance("Y", 1.0, 1.0, False), -1.0)
+        self.assertEqual(bd.axis_distance("Z", 1.0, -10.0, False), 10.0)
+        self.assertEqual(bd.axis_distance("X", 0.1, 3.0, True), 0.3)  # "%.1f" of value * unit
+
     def test_queue_options_from_print_dialog(self):
         params = SimpleNamespace(auto_bed_leveling=2, task_bed_leveling=False, auto_flow_cali=1, task_flow_cali=True,
                                  auto_offset_cali=0, task_vibration_cali=False, task_layer_inspect=True,

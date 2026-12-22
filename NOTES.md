@@ -37,7 +37,8 @@ Printer agent methods implemented: `get_agent_info`, all nine `set_*_fn` callbac
 `send_message`, `send_message_to_printer`, `start_send_gcode_to_sdcard` (including OrcaSlicer's
 `verify_job` probe), `start_local_print`, `start_local_print_with_record`, `start_print`,
 `start_sdcard_print` (not supported), `bind_detect`, `check_cert`, `ping_bind`, `bind`, `unbind`,
-`request_bind_ticket`, `get_camera_stream_mode`, `get_camera_url` (see "Device tab camera").
+`request_bind_ticket`, `get_camera_stream_mode`, `get_camera_url` (see "Device tab camera"),
+`command_axis_control`, `command_go_home` (see "Device tab moves and homing").
 
 ### How OrcaSlicer drives an agent (read from the source, confirmed in the GUI)
 
@@ -192,6 +193,41 @@ per-session secret path `/<secret>/<printer id>`:
   audit matches the `socket.bind` host against that `scheme://host` grant
   (`PluginAuditManager.cpp` `network_permission_matches`). The URL is empty until the socket is
   bound, which is the next Monitor update.
+
+### Device tab moves and homing
+
+Read from the sources of all three tags. `StatusPanel.cpp` (`on_axis_ctrl_xy`, `on_axis_ctrl_z_*`)
+and `MachineObject::command_axis_control` / `command_go_home` are the same in each, and so are
+the defaults in `IPrinterAgent.hpp` and the trampoline overrides (`ORCA_PY_AGENT_OVERRIDE_DEFAULT`):
+
+- The X/Y pad sends `command_axis_control(dev, "X"|"Y", 1.0, ±10|±1, 3000, is_core_xy, …)`, the Z
+  buttons `("Z", 1.0, ∓10|∓1, 900)` ("bed up" is negative), and the pad's centre
+  `command_go_home(dev, is_printing, supports_mqtt_homing, …)`. All on the UI thread; the return
+  code goes to `command_with_dialog`, which shows "This control is not supported on this
+  printer." only for -7010 (or -7020), and nothing otherwise.
+- The default implementation makes `gcode_line` messages: `G91 / G1 <axis><value> F<speed> / G90`
+  with `value = input × unit`, inverted for Y and Z unless the printer is CoreXY, formatted `%.1f`;
+  homing is `back_to_center` with the `fun` bit 32, else `G28` (`G28 X` while printing). Until
+  now these reached `send_message_to_printer` and were answered -7010, which showed the dialog.
+- The buttons are enabled unless the printer is printing and cannot resume
+  (`show_printing_status`), so also while paused, where `is_printing` is true.
+- `is_axis_at_home` treats `home_flag` 0 as homed. The push carries no `home_flag`, so the
+  "recenter" dialog never appears; Bambuddy reports no homing state either.
+
+Bambuddy 1.2.5.7 has no G-code route, but `POST /printers/{id}/xy-jog?x=&y=` (F6000),
+`/bed-jog?distance=` (F600) and `/home-axes` (always a bare `G28`), each sent as `G91 / G1 … /
+G90` over MQTT, with no soft-endstop clamp (`routes/printers.py`, #2579). `bed-jog`'s distance is
+the G-code Z value unchanged on every model, and so is `xy-jog`'s. They need `printers:control`,
+which an API key gets from `can_control_printer` ("Control Printer").
+
+So the agent overrides both methods. `bambu_dialect.axis_distance` computes the G-code distance
+exactly as the default does, and `Service.agent_move` / `agent_home` queue the request on the
+device thread (in click order, never on the UI thread) and return 0. E (the extruder buttons)
+still answers -7010. Homing with `is_printing` (a paused print) is refused with a notification:
+OrcaSlicer asks for X only, `home-axes` would home Z into the print. A failure (403 without
+Control Printer, 400 "Printer not connected") is an error notification, repeated only when the
+reason changes or after 30 s; OrcaSlicer has no other channel for it. Test connection lists a key
+without the flag as a warning.
 
 ### Agent not started at startup (2.5.0-alpha)
 
@@ -377,6 +413,9 @@ so the plugin is not presented as an official product of either.
 | `DELETE /library/files/{id}` | library:delete (Manage Library) | drop a just-uploaded duplicate |
 | `POST /queue/` | queue:create (Manage Queue) | queue item: `library_file_id`, `printer_id` or `target_model`, `manual_start`, `plate_id`, print options, `ams_mapping` |
 | `GET /queue/{id}` | queue:read (Read Status) | milestones: pending / printing / completed / failed / cancelled / skipped |
+| `POST /printers/{id}/xy-jog?x=&y=` | printers:control (Control Printer) | Device tab X/Y moves |
+| `POST /printers/{id}/bed-jog?distance=` | printers:control | Device tab Z moves (G-code Z, unchanged) |
+| `POST /printers/{id}/home-axes` | printers:control | Device tab home button (full `G28`) |
 
 ### Mapping of the three actions
 
@@ -494,7 +533,7 @@ On the wire it is checked by the unit tests only; there was no real proxy to tes
 
 ## Verification log
 
-Automated (`python3 -m unittest discover -s tests`): 162 tests, 5 of them live tests that skip
+Automated (`python3 -m unittest discover -s tests`): 173 tests, 5 of them live tests that skip
 without `BAMBUDDY_TEST_URL`. They cover:
 - the REST client against a scripted HTTP server: headers, every error class including Cloudflare
   redirect, 403 and 413, timeouts, refused connections, multipart streaming, cancel, camera token
@@ -654,3 +693,10 @@ s instead of 2 x the timeout, the last good family first, a timeout when no fami
 still a refused connection, every audited target the host and never an IP (an audit hook), the
 family order, the client using it. Checked by the user in OrcaSlicer after the second fix (not
 timed). Not verified: an IPv6-only network, Windows (the select/connect_ex path differs there).
+
+Device tab moves and homing (2026-12-20). Read from the OrcaSlicer sources at `v2.5.0-alpha`,
+`v2.5.0-beta` and `v2.5.0-rc` (GitHub) and Bambuddy `v1.2.5.7`; see "Device tab moves and homing".
+Unit-tested (11 tests): the distance rule for CoreXY and bed-slingers, the three routes with their
+query strings, click order on the device thread, E not supported, no homing while paused, a 403
+without Control Printer reported once per streak, the agent overrides with OrcaSlicer's argument
+lists. Checked by the user in OrcaSlicer on a P1S: works.

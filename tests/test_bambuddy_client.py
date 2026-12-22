@@ -279,6 +279,29 @@ class ClientTest(unittest.TestCase):
             self.client().open_camera_stream(1)
         self.assertIn("text/html", e.exception.message)
 
+    # -- motion --
+
+    def test_jog_and_home_requests(self):
+        c = self.client()
+        c.xy_jog(1, x=-10.0)
+        c.bed_jog(1, 1.0)
+        c.home_axes(1)
+        reqs = self.server.requests[-3:]
+        self.assertEqual([r["method"] for r in reqs], ["POST"] * 3)
+        self.assertEqual(
+            [r["path"] for r in reqs],
+            ["/api/v1/printers/1/xy-jog?x=-10.0&y=0.0", "/api/v1/printers/1/bed-jog?distance=1.0", "/api/v1/printers/1/home-axes"],
+        )
+        self.assertTrue(all(r["headers"]["X-API-Key"] == KEY for r in reqs))
+
+    def test_jog_without_control_permission(self):
+        self.server.route("POST", "/api/v1/printers/1/xy-jog", status=403,
+                          body={"detail": "API key does not have 'can_control_printer' permission"})
+        with self.assertRaises(BambuddyError) as e:
+            self.client().xy_jog(1, y=1.0)
+        self.assertEqual(e.exception.kind, "permission")
+        self.assertIn("can_control_printer", e.exception.message)
+
     # -- Test connection report --
 
     def test_connection_report_all_good(self):
@@ -294,6 +317,14 @@ class ClientTest(unittest.TestCase):
         text = " ".join(t for _, t in r["lines"])
         self.assertIn("can_manage_library", text)
         self.assertIn("can_queue", text)
+
+    def test_connection_report_without_control_is_only_a_warning(self):
+        bambuddy_routes(self.server, permissions=["printers:read", "queue:read", "camera:view", "library:upload", "queue:create"])
+        r = run_connection_test(self.client())
+        self.assertTrue(r["ok"])
+        warning = [t for level, t in r["lines"] if level == "warn"]
+        self.assertEqual(len(warning), 1)
+        self.assertIn("'Control Printer' (can_control_printer)", warning[0])
 
     def test_connection_report_lists_extra_headers_and_skipped_lines(self):
         conn = Connection(self.server.url, api_key=KEY, timeout=5, extra_headers=(("X-Proxy-Token", "s3cret"),),

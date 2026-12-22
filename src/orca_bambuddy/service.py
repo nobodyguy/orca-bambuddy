@@ -79,6 +79,13 @@ RESTART_FOR_NETWORK = (
     "OrcaSlicer has not allowed the plugin to connect to {host} yet. Restart OrcaSlicer and "
     "answer Yes when it asks for network access to {host}."
 )
+# A failed Device tab move is reported once, not for every click that follows it.
+MOTION_REPEAT_S = 30
+HOME_WHILE_PAUSED = (
+    "Bambuddy: homing is not available while a print is paused. OrcaSlicer would home only X, "
+    "but Bambuddy always homes every axis, which could run into the print."
+)
+CONTROL_PERMISSION = "Create a key with 'Control Printer' in Bambuddy > Settings > API Keys."
 PRINT_HOST_DEVICE = (
     "This printer preset has a print host set, so OrcaSlicer connects to that address instead "
     "of a Bambuddy printer. Clear the print host in the printer preset, then select the "
@@ -986,8 +993,63 @@ class Service:
         if section == "pushing" or (section == "print" and command in ("push_status", "pushall")):
             self.agent.next_push = 0.0
             return bd.OK
-        # Pause/resume/stop, temperatures, AMS and camera commands are phase 2.
+        # Pause/resume/stop, temperatures, AMS and camera commands are phase 2. The Device
+        # tab's moves and homing arrive as agent_move/agent_home instead (orca_adapter).
         return bd.ERR_NOT_SUPPORTED
+
+    # ---- Device tab motion controls -------------------------------------------
+
+    def agent_move(self, dev: str, axis: str, distance: float) -> int:
+        """command_axis_control(), on the UI thread: move X or Y, or change the nozzle-bed gap
+        (Z), by a relative G-code distance in mm. The request runs on the device thread, and a
+        failure becomes a notification: OrcaSlicer shows nothing for these commands."""
+        if axis not in bd.MOVE_AXES:
+            return bd.ERR_NOT_SUPPORTED  # "E": the extruder buttons
+        if not distance:
+            return bd.OK
+        what = f"move {axis} by {distance:+g} mm"
+        if axis == "Z":
+            return self._submit_motion(dev, what, lambda client, pid: client.bed_jog(pid, distance))
+        return self._submit_motion(dev, what, lambda client, pid: client.xy_jog(pid, **{axis.lower(): distance}))
+
+    def agent_home(self, dev: str, printing: bool) -> int:
+        """command_go_home(), on the UI thread. OrcaSlicer enables homing while idle or paused
+        (StatusPanel show_printing_status) and homes only X while paused (G28 X), but
+        Bambuddy's home-axes always runs the full G28, so a paused print is refused."""
+        if printing:
+            self.host.notify("warning", HOME_WHILE_PAUSED)
+            return bd.ERR_FAILED
+        return self._submit_motion(dev, "home the axes", lambda client, pid: client.home_axes(pid))
+
+    def _submit_motion(self, dev: str, what: str, call) -> int:
+        if not self.started:
+            self.host.notify("error", "Bambuddy: " + NO_THREADS)
+            return bd.ERR_FAILED
+        self.submit_device(self._motion, dev, what, call)
+        return bd.OK
+
+    def _motion(self, dev: str, what: str, call) -> None:
+        """On the device thread, so moves run in click order and never on the UI thread."""
+        client = self.client
+        try:
+            if client is None:
+                raise BambuddyError("bad_url", self._no_client("Bambuddy URL not set. Enter it in the Bambuddy tab."))
+            printer = self.printer_for_dev(dev)
+            if printer is None:
+                raise BambuddyError("not_found", "Bambuddy no longer has this printer (or it is turned off in Bambuddy).")
+            call(client, printer["id"])
+        except BambuddyError as e:
+            reason = e.message
+            if e.kind == "permission":
+                reason += " " + CONTROL_PERMISSION
+            log.warning("Could not %s on %s: %s", what, dev, reason)
+            a, now = self.agent, time.monotonic()
+            if a.motion_error is None or a.motion_error[0] != reason or now - a.motion_error[1] > MOTION_REPEAT_S:
+                self.host.notify("error", f"Bambuddy: could not {what} on {self.printer_name(dev)}: {reason}")
+            a.motion_error = (reason, now)
+            return
+        log.info("%s on %s", what, dev)
+        self.agent.motion_error = None
 
     # ---- Device tab camera ------------------------------------------------------
 
@@ -1159,6 +1221,7 @@ class AgentState:
     dual: dict = field(default_factory=dict)  # dev_id -> printer has two hotends
     failing_since: float | None = None  # status requests of the connected printer failing since
     failure_reported: bool = False
+    motion_error: tuple | None = None  # (reason, monotonic time) of the last failed move or home
 
     def emit(self, key: str, *args) -> None:
         fn = self.callbacks.get(key)

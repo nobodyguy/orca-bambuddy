@@ -35,9 +35,15 @@ REQUIRED_PERMISSIONS = {
     "camera:view": ("can_read_status", "show the camera"),
     "library:upload": ("can_manage_library", "upload files"),
     "queue:create": ("can_queue", "queue and start prints"),
+    "printers:control": ("can_control_printer", "move and home the print head from the Device tab"),
 }
 # How Bambuddy's Settings > API Keys dialog labels each flag.
-SCOPE_LABELS = {"can_read_status": "Read Status", "can_queue": "Manage Queue", "can_manage_library": "Manage Library"}
+SCOPE_LABELS = {
+    "can_read_status": "Read Status",
+    "can_queue": "Manage Queue",
+    "can_manage_library": "Manage Library",
+    "can_control_printer": "Control Printer",
+}
 
 # Headers the plugin sets itself; extra headers must not replace them.
 RESERVED_HEADERS = frozenset(
@@ -596,6 +602,23 @@ class BambuddyClient:
             resp.close()
             raise BambuddyError("bad_url", f"Bambuddy did not answer with a camera stream (got {ctype or 'no content type'}).")
         return resp
+
+    # ---- motion (printers:control, the key's "Control Printer") ---------------
+    # Bambuddy sends each as G91 / G1 ... / G90 over MQTT (routes/printers.py). Nothing
+    # clamps the move: the printer firmware ignores soft endstops for G-code over MQTT.
+
+    def xy_jog(self, printer_id: int, x: float = 0.0, y: float = 0.0) -> dict:
+        """Move the print head by a relative G-code X/Y distance in mm (at most 200)."""
+        return self._json("POST", f"/printers/{int(printer_id)}/xy-jog", params={"x": float(x), "y": float(y)})
+
+    def bed_jog(self, printer_id: int, distance: float) -> dict:
+        """Change the nozzle-bed gap by a relative G-code Z distance in mm: positive opens it,
+        on every model (the bed moves on X1/P1/H2, the head on A1)."""
+        return self._json("POST", f"/printers/{int(printer_id)}/bed-jog", params={"distance": float(distance)})
+
+    def home_axes(self, printer_id: int) -> dict:
+        """The printer's full auto-home (a bare G28, whatever the axes argument says)."""
+        return self._json("POST", f"/printers/{int(printer_id)}/home-axes")
 
     # ---- library and queue ----------------------------------------------------
 

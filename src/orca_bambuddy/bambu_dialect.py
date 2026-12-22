@@ -329,6 +329,17 @@ def push_status(status: dict, sequence: int, dual: bool = False) -> str:
     return json.dumps({"print": p})
 
 
+MOVE_AXES = ("X", "Y", "Z")
+
+
+def axis_distance(axis: str, unit: float, input_val: float, is_core_xy: bool) -> float:
+    """The G-code distance (mm) of a Device tab move, as OrcaSlicer's own command_axis_control
+    computes it (IPrinterAgent.hpp, the same on 2.5.0-alpha, -beta and -rc): the button's value
+    times the unit, Y and Z inverted unless the printer is CoreXY, one decimal."""
+    value = -input_val if not is_core_xy and axis in ("Y", "Z") else input_val
+    return round(value * unit, 1)
+
+
 def command_of(json_str: str) -> tuple[str, str]:
     """(section, command) of a Bambu-style command, e.g. ("info", "get_version")."""
     try:
