@@ -293,6 +293,7 @@ If you prefer not to enable the experimental printer agents:
 | This plate was sliced for X1C, but *printer* is a A1 Mini | select the matching printer preset and slice again |
 | The plugin is not allowed to start its background threads | you answered No to the thread prompt: reinstall the plugin, or restart and answer Yes |
 | OrcaSlicer has not allowed the plugin to connect to *host* yet / did not allow the plugin to connect | OrcaSlicer 2.5.0-beta and later: restart OrcaSlicer after setting the URL, and answer Yes to the network prompt |
+| Device tab very slow (status every 15-45 s) while the Bambuddy web UI is fine | fixed in this version: the plugin no longer waits for IPv6 addresses that never answer (a network with a broken IPv6 route), it tries IPv4 after 0.25 s as browsers do. It connects by host name only, so OrcaSlicer does not ask about single IP addresses; any it saved from a test build are unused |
 | Device tab says "Connecting..." or "Failed to connect to the printer" | the plugin got no status from Bambuddy. A notification *no status of printer for 30 s* gives the reason; check that Bambuddy is reachable |
 | This printer preset has a print host set … | clear the print host of the printer preset, then select the printer from the Bambuddy list in the Device tab |
 | OrcaSlicer selected this printer preset before the Bambuddy printer agent was ready … | OrcaSlicer 2.5.0-alpha: select another printer preset and then the Bambuddy one again |
@@ -355,7 +356,7 @@ saved API key**.
 ## Development
 
 ```
-python3 -m unittest discover -s tests                       # 155 tests; no OrcaSlicer, no printers
+python3 -m unittest discover -s tests                       # 162 tests; no OrcaSlicer, no printers
 BAMBUDDY_TEST_URL=http://127.0.0.1:8000 BAMBUDDY_TEST_KEY=bb_... \
   python3 -m unittest discover -s tests -p 'test_live*'      # against a real Bambuddy
 python3 tools/build_wheel.py                                # writes dist/*.whl (standard library only)

@@ -418,6 +418,44 @@ Other findings:
 Each produces its own message. `CF-Access-*` headers are sent only when **Cloudflare Access** is
 ticked.
 
+### Connecting: one address after another, not one timeout after another
+
+Reported by the user on 2026-12-22: the Device tab updated every 46 s (sometimes 16 s) instead
+of every 3 s, while the Bambuddy web UI through the same Cloudflare host and Access was fine.
+OrcaSlicer's debug log showed the pushes, with consecutive sequence ids, 46.1 s apart.
+
+Cause: urllib opens every request with `socket.create_connection`, which tries the getaddrinfo
+results in order and gives each the full timeout. A Cloudflare host resolves to two IPv6 and then
+two IPv4 addresses, and on the user's network (an IPv6 default route on `en15`, IPv6 to the
+internet timing out) each request waited 2 x 8 s for a status (`DEVICE_STATUS_TIMEOUT_S`) and
+2 x 15 s for the printer list of the 30 s announce, hence 16 s and 16 + 30 = 46 s. Browsers race
+the families (Happy Eyeballs) and were not affected.
+
+`bambuddy._connect` replaces `create_connection` for every client request (status, printers,
+uploads, camera stream) through `_HTTPConnection` / `_HTTPSConnection`, which urllib's handlers get
+in `do_open`. It races the address families (Happy Eyeballs, RFC 8305): one attempt per family in
+the resolver's order, the next after `CONNECT_ATTEMPT_DELAY_S` (0.25 s) or as soon as one fails,
+the first to connect wins, and the family that connected last is tried first next time.
+
+The audit shapes it (all three tags' `PluginAuditManager.cpp`). Events nested in a granted
+`http.client.connect` are covered only while nothing but stdlib frames sit between them and it
+(`covered_by_root_frame`: "plugin or library code the operation calls back into acts on its
+own"). `_connect` is plugin code, so its events are judged on their own target. A first version
+connected to each IP address and OrcaSlicer asked the user about every IPv4 and IPv6 address of
+the host. `network_permission_matches` matches a bare host and an address tuple whose first item
+is the host (`network_host_from_target`, `('host', 443)`) against the `scheme://host` grant, and a
+targetless event such as `socket.__new__` against any network grant. So `_connect` calls
+`socket.getaddrinfo(host)` only to learn the families and connects to `(host, port)`, letting
+Python pick that family's first address; it never names an IP. The cost: a second address of the
+same family is not tried. It runs in the calling thread on non-blocking sockets and `select`,
+since a thread per attempt would be audited too.
+
+On the user's Mac, to `one.one.one.one:443` with 8 s: `socket.create_connection` 16.01 s (audited
+targets: three IP addresses), `_connect` 0.26 s, then 0.00 s (audited targets: the host only).
+
+Each request still opens a new connection (urllib sends `Connection: close`), so every request
+through Cloudflare pays a TCP and TLS handshake; that is a few hundred ms, not seconds.
+
 ### Other reverse proxies
 
 The **Extra HTTP headers** setting holds `Name: value` lines, and the plugin sends them with every
@@ -456,7 +494,7 @@ On the wire it is checked by the unit tests only; there was no real proxy to tes
 
 ## Verification log
 
-Automated (`python3 -m unittest discover -s tests`): 155 tests, 5 of them live tests that skip
+Automated (`python3 -m unittest discover -s tests`): 162 tests, 5 of them live tests that skip
 without `BAMBUDDY_TEST_URL`. They cover:
 - the REST client against a scripted HTTP server: headers, every error class including Cloudflare
   redirect, 403 and 413, timeouts, refused connections, multipart streaming, cancel, camera token
@@ -607,3 +645,12 @@ AMS humidity always "E" (2026-12-20), reported by the user. Read from the OrcaSl
 `v2.5.0-alpha`, `v2.5.0-beta` and `v2.5.0-rc` (GitHub) and Bambuddy `v1.2.5.7`; see "AMS humidity"
 above. Unit-tested: the index at every band edge, the percentage passed as `humidity_raw`, no fields
 without a reading. Checked by the user in OrcaSlicer on a P1S with an AMS: works.
+
+Slow Device tab behind Cloudflare (2026-12-22), reported by the user; see "Connecting: one address
+after another". Found in OrcaSlicer's debug log (pushes 46.1 s apart) and reproduced on the user's
+Mac with a Cloudflare host. The first fix worked but made OrcaSlicer ask about every IP address
+(reported by the user); the second connects by host name. Unit-tested: a dead IPv6 costs less than 2
+s instead of 2 x the timeout, the last good family first, a timeout when no family answers, refused
+still a refused connection, every audited target the host and never an IP (an audit hook), the
+family order, the client using it. Checked by the user in OrcaSlicer after the second fix (not
+timed). Not verified: an IPv6-only network, Windows (the select/connect_ex path differs there).
