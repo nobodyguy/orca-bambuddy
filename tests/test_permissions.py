@@ -170,6 +170,23 @@ class LoadTimeRequestTest(unittest.TestCase):
         agent.service = types.SimpleNamespace(camera_url=lambda: "http://127.0.0.1:1/s/1")
         self.assertEqual(agent.get_camera_url(), "http://127.0.0.1:1/s/1")
 
+    def test_agent_moves_and_home_reach_the_service(self):
+        _, module_file = self.install()
+        adapter = self.adapter_at(module_file)
+        agent = adapter.BambuddyAgent()
+        calls = []
+        agent.service = types.SimpleNamespace(
+            agent_move=lambda dev, axis, distance: calls.append(("move", dev, axis, distance)) or 0,
+            agent_home=lambda dev, printing: calls.append(("home", dev, printing)) or 0,
+        )
+        # The arguments OrcaSlicer passes (DeviceManager.cpp command_axis_control / command_go_home).
+        self.assertEqual(agent.command_axis_control("bambuddy-1", "Z", 1.0, -10.0, 900, False, False, 7, True), 0)
+        self.assertEqual(agent.command_go_home("bambuddy-1", False, False, 8, True), 0)
+        self.assertEqual(calls, [("move", "bambuddy-1", "Z", 10.0), ("home", "bambuddy-1", False)])
+        agent.service = None  # not loaded: an error code, no exception into OrcaSlicer's UI thread
+        self.assertEqual(agent.command_axis_control("bambuddy-1", "X", 1.0, 1.0, 3000, True, False, 9, True), -1)
+        self.assertEqual(agent.command_go_home("bambuddy-1", False, False, 10, True), -1)
+
     def test_alpha_signature_means_unaudited_threads(self):
         def alpha(fs_read=()):  # 2.5.0-alpha: fs_read only
             raise AssertionError("not reached")

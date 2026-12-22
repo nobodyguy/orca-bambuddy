@@ -37,7 +37,8 @@ Printer agent methods implemented: `get_agent_info`, all nine `set_*_fn` callbac
 `send_message`, `send_message_to_printer`, `start_send_gcode_to_sdcard` (including OrcaSlicer's
 `verify_job` probe), `start_local_print`, `start_local_print_with_record`, `start_print`,
 `start_sdcard_print` (not supported), `bind_detect`, `check_cert`, `ping_bind`, `bind`, `unbind`,
-`request_bind_ticket`, `get_camera_stream_mode`, `get_camera_url` (see "Device tab camera").
+`request_bind_ticket`, `get_camera_stream_mode`, `get_camera_url` (see "Device tab camera"),
+`command_axis_control`, `command_go_home` (see "Device tab moves and homing").
 
 ### How OrcaSlicer drives an agent (read from the source, confirmed in the GUI)
 
@@ -133,6 +134,19 @@ use is not shown. Bambuddy does not pass the sensor on; the plugin sends 1 unles
 `vt_tray` entry id 254, which the plugin sends with the fields of a `vir_slot` entry; without it
 the Ext slot shows "?". The temperature and AMS controls of the Device tab still answer "not supported".
 
+AMS humidity (both push shapes). Bambu sends two fields per unit and OrcaSlicer reads both as
+strings (`DevFilaSystem.cpp`): `humidity`, a 1-5 index where 5 is driest, and `humidity_raw`, the
+percentage. Which one is drawn depends on the unit's type (`AMSItem.cpp`
+`AMSinfo::get_humidity_display_idx`, the same in all three tags): a classic AMS (type 1, also every
+unit of a single-nozzle push, which carries no `info`) shows the index as a letter (5 = A ... 1 = E)
+and falls back to 1 for any other value; an AMS 2 Pro or HT shows the percentage and derives the
+icon from it (<20 % 5, <40 % 4, <60 % 3, <80 % 2, else 1). Bambuddy 1.2.5.7's status
+`ams[].humidity` is the percentage only (`utils/ams_humidity.py`; `None` when the printer sent no
+`humidity_raw`). Sent as `humidity` it made every unit show "E". The plugin now sends it as
+`humidity_raw` and the index computed with OrcaSlicer's bands as `humidity`; without a reading it
+sends neither, and OrcaSlicer keeps its last value (default 5, "A") since it cannot hide the
+indicator.
+
 ### Device tab camera
 
 Read from the sources of all three tags; the camera code is the same in the alpha, beta and rc
@@ -179,6 +193,41 @@ per-session secret path `/<secret>/<printer id>`:
   audit matches the `socket.bind` host against that `scheme://host` grant
   (`PluginAuditManager.cpp` `network_permission_matches`). The URL is empty until the socket is
   bound, which is the next Monitor update.
+
+### Device tab moves and homing
+
+Read from the sources of all three tags. `StatusPanel.cpp` (`on_axis_ctrl_xy`, `on_axis_ctrl_z_*`)
+and `MachineObject::command_axis_control` / `command_go_home` are the same in each, and so are
+the defaults in `IPrinterAgent.hpp` and the trampoline overrides (`ORCA_PY_AGENT_OVERRIDE_DEFAULT`):
+
+- The X/Y pad sends `command_axis_control(dev, "X"|"Y", 1.0, ±10|±1, 3000, is_core_xy, …)`, the Z
+  buttons `("Z", 1.0, ∓10|∓1, 900)` ("bed up" is negative), and the pad's centre
+  `command_go_home(dev, is_printing, supports_mqtt_homing, …)`. All on the UI thread; the return
+  code goes to `command_with_dialog`, which shows "This control is not supported on this
+  printer." only for -7010 (or -7020), and nothing otherwise.
+- The default implementation makes `gcode_line` messages: `G91 / G1 <axis><value> F<speed> / G90`
+  with `value = input × unit`, inverted for Y and Z unless the printer is CoreXY, formatted `%.1f`;
+  homing is `back_to_center` with the `fun` bit 32, else `G28` (`G28 X` while printing). Until
+  now these reached `send_message_to_printer` and were answered -7010, which showed the dialog.
+- The buttons are enabled unless the printer is printing and cannot resume
+  (`show_printing_status`), so also while paused, where `is_printing` is true.
+- `is_axis_at_home` treats `home_flag` 0 as homed. The push carries no `home_flag`, so the
+  "recenter" dialog never appears; Bambuddy reports no homing state either.
+
+Bambuddy 1.2.5.7 has no G-code route, but `POST /printers/{id}/xy-jog?x=&y=` (F6000),
+`/bed-jog?distance=` (F600) and `/home-axes` (always a bare `G28`), each sent as `G91 / G1 … /
+G90` over MQTT, with no soft-endstop clamp (`routes/printers.py`, #2579). `bed-jog`'s distance is
+the G-code Z value unchanged on every model, and so is `xy-jog`'s. They need `printers:control`,
+which an API key gets from `can_control_printer` ("Control Printer").
+
+So the agent overrides both methods. `bambu_dialect.axis_distance` computes the G-code distance
+exactly as the default does, and `Service.agent_move` / `agent_home` queue the request on the
+device thread (in click order, never on the UI thread) and return 0. E (the extruder buttons)
+still answers -7010. Homing with `is_printing` (a paused print) is refused with a notification:
+OrcaSlicer asks for X only, `home-axes` would home Z into the print. A failure (403 without
+Control Printer, 400 "Printer not connected") is an error notification, repeated only when the
+reason changes or after 30 s; OrcaSlicer has no other channel for it. Test connection lists a key
+without the flag as a warning.
 
 ### Agent not started at startup (2.5.0-alpha)
 
@@ -364,6 +413,9 @@ so the plugin is not presented as an official product of either.
 | `DELETE /library/files/{id}` | library:delete (Manage Library) | drop a just-uploaded duplicate |
 | `POST /queue/` | queue:create (Manage Queue) | queue item: `library_file_id`, `printer_id` or `target_model`, `manual_start`, `plate_id`, print options, `ams_mapping` |
 | `GET /queue/{id}` | queue:read (Read Status) | milestones: pending / printing / completed / failed / cancelled / skipped |
+| `POST /printers/{id}/xy-jog?x=&y=` | printers:control (Control Printer) | Device tab X/Y moves |
+| `POST /printers/{id}/bed-jog?distance=` | printers:control | Device tab Z moves (G-code Z, unchanged) |
+| `POST /printers/{id}/home-axes` | printers:control | Device tab home button (full `G28`) |
 
 ### Mapping of the three actions
 
@@ -405,6 +457,44 @@ Other findings:
 Each produces its own message. `CF-Access-*` headers are sent only when **Cloudflare Access** is
 ticked.
 
+### Connecting: one address after another, not one timeout after another
+
+Reported by the user on 2026-12-22: the Device tab updated every 46 s (sometimes 16 s) instead
+of every 3 s, while the Bambuddy web UI through the same Cloudflare host and Access was fine.
+OrcaSlicer's debug log showed the pushes, with consecutive sequence ids, 46.1 s apart.
+
+Cause: urllib opens every request with `socket.create_connection`, which tries the getaddrinfo
+results in order and gives each the full timeout. A Cloudflare host resolves to two IPv6 and then
+two IPv4 addresses, and on the user's network (an IPv6 default route on `en15`, IPv6 to the
+internet timing out) each request waited 2 x 8 s for a status (`DEVICE_STATUS_TIMEOUT_S`) and
+2 x 15 s for the printer list of the 30 s announce, hence 16 s and 16 + 30 = 46 s. Browsers race
+the families (Happy Eyeballs) and were not affected.
+
+`bambuddy._connect` replaces `create_connection` for every client request (status, printers,
+uploads, camera stream) through `_HTTPConnection` / `_HTTPSConnection`, which urllib's handlers get
+in `do_open`. It races the address families (Happy Eyeballs, RFC 8305): one attempt per family in
+the resolver's order, the next after `CONNECT_ATTEMPT_DELAY_S` (0.25 s) or as soon as one fails,
+the first to connect wins, and the family that connected last is tried first next time.
+
+The audit shapes it (all three tags' `PluginAuditManager.cpp`). Events nested in a granted
+`http.client.connect` are covered only while nothing but stdlib frames sit between them and it
+(`covered_by_root_frame`: "plugin or library code the operation calls back into acts on its
+own"). `_connect` is plugin code, so its events are judged on their own target. A first version
+connected to each IP address and OrcaSlicer asked the user about every IPv4 and IPv6 address of
+the host. `network_permission_matches` matches a bare host and an address tuple whose first item
+is the host (`network_host_from_target`, `('host', 443)`) against the `scheme://host` grant, and a
+targetless event such as `socket.__new__` against any network grant. So `_connect` calls
+`socket.getaddrinfo(host)` only to learn the families and connects to `(host, port)`, letting
+Python pick that family's first address; it never names an IP. The cost: a second address of the
+same family is not tried. It runs in the calling thread on non-blocking sockets and `select`,
+since a thread per attempt would be audited too.
+
+On the user's Mac, to `one.one.one.one:443` with 8 s: `socket.create_connection` 16.01 s (audited
+targets: three IP addresses), `_connect` 0.26 s, then 0.00 s (audited targets: the host only).
+
+Each request still opens a new connection (urllib sends `Connection: close`), so every request
+through Cloudflare pays a TCP and TLS handshake; that is a few hundred ms, not seconds.
+
 ### Other reverse proxies
 
 The **Extra HTTP headers** setting holds `Name: value` lines, and the plugin sends them with every
@@ -443,7 +533,7 @@ On the wire it is checked by the unit tests only; there was no real proxy to tes
 
 ## Verification log
 
-Automated (`python3 -m unittest discover -s tests`): 152 tests, 5 of them live tests that skip
+Automated (`python3 -m unittest discover -s tests`): 173 tests, 5 of them live tests that skip
 without `BAMBUDDY_TEST_URL`. They cover:
 - the REST client against a scripted HTTP server: headers, every error class including Cloudflare
   redirect, 403 and 413, timeouts, refused connections, multipart streaming, cancel, camera token
@@ -589,3 +679,24 @@ External spool (2026-11-02), reported by the user on the same P1S (grey PLA on t
 shown as "?"). Fixed by `vt_tray`. Checked in the 2.5.0-rc AppImage against the scripted Bambuddy
 (grey PLA, id 254): Ext shows PLA in grey while A3 feeds; with `tray_now` 254 the path runs from
 Ext to the extruder in grey. On the user's P1S afterwards: Ext shows the grey PLA.
+
+AMS humidity always "E" (2026-12-20), reported by the user. Read from the OrcaSlicer sources at
+`v2.5.0-alpha`, `v2.5.0-beta` and `v2.5.0-rc` (GitHub) and Bambuddy `v1.2.5.7`; see "AMS humidity"
+above. Unit-tested: the index at every band edge, the percentage passed as `humidity_raw`, no fields
+without a reading. Checked by the user in OrcaSlicer on a P1S with an AMS: works.
+
+Slow Device tab behind Cloudflare (2026-12-22), reported by the user; see "Connecting: one address
+after another". Found in OrcaSlicer's debug log (pushes 46.1 s apart) and reproduced on the user's
+Mac with a Cloudflare host. The first fix worked but made OrcaSlicer ask about every IP address
+(reported by the user); the second connects by host name. Unit-tested: a dead IPv6 costs less than 2
+s instead of 2 x the timeout, the last good family first, a timeout when no family answers, refused
+still a refused connection, every audited target the host and never an IP (an audit hook), the
+family order, the client using it. Checked by the user in OrcaSlicer after the second fix (not
+timed). Not verified: an IPv6-only network, Windows (the select/connect_ex path differs there).
+
+Device tab moves and homing (2026-12-20). Read from the OrcaSlicer sources at `v2.5.0-alpha`,
+`v2.5.0-beta` and `v2.5.0-rc` (GitHub) and Bambuddy `v1.2.5.7`; see "Device tab moves and homing".
+Unit-tested (11 tests): the distance rule for CoreXY and bed-slingers, the three routes with their
+query strings, click order on the device thread, E not supported, no homing while paused, a 403
+without Control Printer reported once per streak, the agent overrides with OrcaSlicer's argument
+lists. Checked by the user in OrcaSlicer on a P1S: works.

@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 import zipfile
 from types import SimpleNamespace
@@ -297,6 +298,72 @@ class AgentTest(ServiceTestBase):
         self.assertEqual(self.service.agent_command("d", '{"info":{"command":"get_version"}}'), bd.OK)
         self.assertEqual(self.service.agent_command("d", '{"pushing":{"command":"pushall"}}'), bd.OK)
         self.assertEqual(self.service.agent_command("d", '{"print":{"command":"pause"}}'), bd.ERR_NOT_SUPPORTED)
+
+    # -- Device tab moves and homing --
+
+    def motion_requests(self, count, timeout=5.0):
+        """The jog/home requests, once ``count`` of them reached the server (device thread)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            reqs = [r for r in self.server.requests if r["method"] == "POST" and r["path"].startswith("/api/v1/printers/")]
+            if len(reqs) >= count or time.monotonic() > deadline:
+                return [r["path"].removeprefix("/api/v1/printers/") for r in reqs]
+            time.sleep(0.05)
+
+    def test_moves_and_home_go_to_bambuddy_in_click_order(self):
+        self.service.agent_announce()
+        dev = "bambuddy-00M02"
+        self.assertEqual(self.service.agent_move(dev, "X", 10.0), bd.OK)
+        self.assertEqual(self.service.agent_move(dev, "Y", -1.0), bd.OK)
+        self.assertEqual(self.service.agent_move(dev, "Z", -10.0), bd.OK)
+        self.assertEqual(self.service.agent_home(dev, False), bd.OK)
+        self.assertEqual(
+            self.motion_requests(4),
+            ["2/xy-jog?x=10.0&y=0.0", "2/xy-jog?x=0.0&y=-1.0", "2/bed-jog?distance=-10.0", "2/home-axes"],
+        )
+        self.assertEqual(self.host.notes, [])
+
+    def test_extruder_is_not_supported_and_zero_is_no_move(self):
+        self.assertEqual(self.service.agent_move("bambuddy-00M01", "E", 10.0), bd.ERR_NOT_SUPPORTED)
+        self.assertEqual(self.service.agent_move("bambuddy-00M01", "X", 0.0), bd.OK)
+        time.sleep(0.3)
+        self.assertEqual(self.motion_requests(0, timeout=0), [])
+
+    def test_no_homing_while_paused(self):
+        # Paused: OrcaSlicer would home X only, Bambuddy would home every axis.
+        self.assertEqual(self.service.agent_home("bambuddy-00M01", True), bd.ERR_FAILED)
+        self.assertEqual(self.host.notes, [("warning", svc.HOME_WHILE_PAUSED)])
+        time.sleep(0.3)
+        self.assertEqual(self.motion_requests(0, timeout=0), [])
+
+    def test_move_without_control_permission_is_reported_once(self):
+        self.service.agent_announce()
+        self.server.route("POST", "/api/v1/printers/1/xy-jog", status=403,
+                          body={"detail": "API key does not have 'can_control_printer' permission"})
+        for _ in range(3):
+            self.service._motion("bambuddy-00M01", "move X by +10 mm", lambda c, pid: c.xy_jog(pid, x=10.0))
+        self.assertEqual(len(self.host.notes), 1)
+        level, text = self.host.notes[0]
+        self.assertEqual(level, "error")
+        self.assertIn("could not move X by +10 mm on X1C Office", text)
+        self.assertIn("can_control_printer", text)
+        self.assertIn("'Control Printer'", text)
+        # A success ends the streak; the next failure is reported again.
+        self.service._motion("bambuddy-00M01", "home the axes", lambda c, pid: c.home_axes(pid))
+        self.service._motion("bambuddy-00M01", "move X by +10 mm", lambda c, pid: c.xy_jog(pid, x=10.0))
+        self.assertEqual(len(self.host.notes), 2)
+
+    def test_move_of_an_unknown_printer_or_without_url(self):
+        self.service._motion("bambuddy-gone", "home the axes", lambda c, pid: self.fail("sent"))
+        self.assertIn("no longer has this printer", self.host.notes[-1][1])
+        self.service.configure({"base_url": ""})
+        self.service._motion("bambuddy-00M01", "home the axes", lambda c, pid: self.fail("sent"))
+        self.assertIn("Bambuddy URL not set", self.host.notes[-1][1])
+
+    def test_move_without_threads(self):
+        service = svc.Service(self.host, self.storage)
+        self.assertEqual(service.agent_move("bambuddy-00M01", "X", 1.0), bd.ERR_FAILED)
+        self.assertIn("background threads", self.host.notes[-1][1])
 
     def run_job(self, kind="print", choose=lambda default: default, **kw):
         self.service.agent_announce()
