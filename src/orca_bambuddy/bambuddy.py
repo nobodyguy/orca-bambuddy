@@ -9,9 +9,12 @@ Nothing in this module knows about OrcaSlicer, so it can be tested on its own.
 
 from __future__ import annotations
 
+import errno
+import http.client
 import json
 import os
 import re
+import select
 import socket
 import ssl
 import time
@@ -32,9 +35,16 @@ REQUIRED_PERMISSIONS = {
     "camera:view": ("can_read_status", "show the camera"),
     "library:upload": ("can_manage_library", "upload files"),
     "queue:create": ("can_queue", "queue and start prints"),
+    "printers:control": ("can_control_printer", "stop prints, set temperatures, the light and the print speed, "
+                         "and move and home the print head from the Device tab"),
 }
 # How Bambuddy's Settings > API Keys dialog labels each flag.
-SCOPE_LABELS = {"can_read_status": "Read Status", "can_queue": "Manage Queue", "can_manage_library": "Manage Library"}
+SCOPE_LABELS = {
+    "can_read_status": "Read Status",
+    "can_queue": "Manage Queue",
+    "can_manage_library": "Manage Library",
+    "can_control_printer": "Control Printer",
+}
 
 # Headers the plugin sets itself; extra headers must not replace them.
 RESERVED_HEADERS = frozenset(
@@ -140,6 +150,134 @@ def redact(text: str) -> str:
     return re.sub(r"(token=)[^&\s]+", r"\1***", text)
 
 
+# Happy Eyeballs (RFC 8305): the other address family is tried after this delay instead of after
+# the first attempt timed out. Python's socket.create_connection tries the addresses one by one,
+# each with the full timeout; Cloudflare publishes two IPv6 addresses before two IPv4 ones, so
+# on a network whose IPv6 route goes nowhere every request waited 2 x the timeout (16 s for a
+# Device tab status) while browsers fell back at once.
+CONNECT_ATTEMPT_DELAY_S = 0.25
+_IN_PROGRESS = {errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, getattr(errno, "WSAEWOULDBLOCK", errno.EWOULDBLOCK)}
+_last_good: dict[tuple[str, int], int] = {}  # (host, port) -> address family that connected last
+
+
+def _families(infos: list, first: int | None = None) -> list[int]:
+    """The address families of getaddrinfo results in the order to try them: as returned
+    (RFC 8305 section 4: the resolver's preference first), the one that worked last time in front."""
+    families = list(dict.fromkeys(info[0] for info in infos))
+    if first in families:
+        families.remove(first)
+        families.insert(0, first)
+    return families
+
+
+def _connect(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    """socket.create_connection, but racing the address families: one attempt per family, the
+    next one CONNECT_ATTEMPT_DELAY_S after the previous (or as soon as it fails), the first to
+    connect wins.
+
+    OrcaSlicer 2.5.0-beta and later audit this code on its own (PluginAuditManager.cpp
+    covered_by_root_frame: only stdlib frames may sit between an event and the granted
+    http.client.connect), so every target must be the host the user granted: socket.getaddrinfo
+    and socket.connect get the host name, never an IP address, which would ask about every
+    address. Connecting to (host, port) lets Python pick that family's first address. Runs in the
+    calling thread on non-blocking sockets: a thread per attempt would be audited as well."""
+    host, port = address
+    if not isinstance(timeout, (int, float)):
+        timeout = socket.getdefaulttimeout()
+    deadline = None if timeout is None else time.monotonic() + timeout
+    families = _families(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM), _last_good.get((host, port)))
+    if not families:
+        raise OSError(f"getaddrinfo returned no address for {host}")
+    pending: dict = {}  # socket -> family
+    last_error: OSError | None = None
+    next_start = 0.0
+    try:
+        while True:
+            now = time.monotonic()
+            if families and (not pending or now >= next_start):
+                family = families.pop(0)
+                sock = socket.socket(family, socket.SOCK_STREAM)
+                try:
+                    sock.setblocking(False)
+                    if source_address:
+                        sock.bind(source_address)
+                    err = sock.connect_ex((host, port))
+                except OSError as e:  # e.g. no address of this family after all
+                    sock.close()
+                    last_error = e
+                    continue
+                if err == 0:
+                    return _connected(sock, family, address, timeout, pending)
+                if err not in _IN_PROGRESS:
+                    sock.close()
+                    last_error = OSError(err, os.strerror(err))
+                    continue
+                pending[sock] = family
+                next_start = now + CONNECT_ATTEMPT_DELAY_S
+                continue
+            if not pending:
+                raise last_error or OSError(f"Cannot connect to {host}")
+            if deadline is not None and now >= deadline:
+                raise socket.timeout("timed out")
+            waits = [t - now for t in ((next_start if families else None), deadline) if t is not None]
+            socks = list(pending)
+            # A failed connect shows as writable (POSIX) or in the error list (Windows).
+            _, writable, failed = select.select([], socks, socks, max(0.0, min(waits)) if waits else None)
+            for sock in dict.fromkeys(writable + failed):
+                err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if err == 0 and sock not in failed:
+                    return _connected(sock, pending.pop(sock), address, timeout, pending)
+                pending.pop(sock)
+                sock.close()
+                last_error = OSError(err, os.strerror(err)) if err else OSError(f"Cannot connect to {host}")
+                next_start = 0.0  # one failed: start the next at once
+    finally:
+        for sock in pending:
+            sock.close()
+
+
+def _connected(sock, family, address, timeout, pending: dict):
+    for other in pending:
+        other.close()
+    pending.clear()
+    sock.setblocking(True)
+    sock.settimeout(timeout)
+    _last_good[(address[0], address[1])] = family
+    return sock
+
+
+class _HTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect
+
+
+class _HTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect
+
+
+class _StaggeredConnect:
+    """Mixin for urllib's HTTP(S) handlers: their connections use _connect. Swapping the class
+    in do_open leaves the handlers' version-specific arguments (context, check_hostname) alone."""
+
+    def do_open(self, http_class, req, **kwargs):
+        if issubclass(http_class, http.client.HTTPSConnection):
+            http_class = _HTTPSConnection
+        elif issubclass(http_class, http.client.HTTPConnection):
+            http_class = _HTTPConnection
+        return super().do_open(http_class, req, **kwargs)
+
+
+class _HTTPHandler(_StaggeredConnect, urllib.request.HTTPHandler):
+    pass
+
+
+class _HTTPSHandler(_StaggeredConnect, urllib.request.HTTPSHandler):
+    pass
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     # urllib would resend X-API-Key and the Cloudflare secret to wherever a redirect
     # points (Cloudflare Access redirects to its login host). Surface 3xx instead.
@@ -200,7 +338,7 @@ class BambuddyClient:
     def __init__(self, conn: Connection):
         self.conn = conn
         self.base_url = normalize_base_url(conn.base_url)
-        handlers = [_NoRedirect(), urllib.request.HTTPSHandler(context=_ssl_context(conn))]
+        handlers = [_NoRedirect(), _HTTPHandler(), _HTTPSHandler(context=_ssl_context(conn))]
         self._opener = urllib.request.build_opener(*handlers)
         self._camera_token: tuple[str, float] | None = None
         self.behind_cloudflare = conn.uses_cloudflare_access
@@ -465,6 +603,49 @@ class BambuddyClient:
             resp.close()
             raise BambuddyError("bad_url", f"Bambuddy did not answer with a camera stream (got {ctype or 'no content type'}).")
         return resp
+
+    # ---- printer control (printers:control, the key's "Control Printer") ------
+
+    def set_chamber_light(self, printer_id: int, on: bool) -> dict:
+        """Switch the chamber light. Bambuddy sends ledctrl for both chamber_light and
+        chamber_light2 (bambu_mqtt.set_chamber_light; the H2D has two)."""
+        return self._json("POST", f"/printers/{int(printer_id)}/chamber-light", params={"on": "true" if on else "false"})
+
+    def stop_print(self, printer_id: int) -> dict:
+        """Stop the current print. Bambuddy sends print.stop to the printer
+        (bambu_mqtt.stop_print) and records the job as cancelled by the user."""
+        return self._json("POST", f"/printers/{int(printer_id)}/print/stop")
+
+    def set_print_speed(self, printer_id: int, level: int) -> dict:
+        """Set the speed level: 1 silent, 2 standard, 3 sport, 4 ludicrous. Bambuddy sends
+        print_speed to the printer (bambu_mqtt.set_print_speed) and refuses other levels."""
+        return self._json("POST", f"/printers/{int(printer_id)}/print-speed", params={"mode": str(int(level))})
+
+    def set_temperature(self, printer_id: int, heater: str, target: int, nozzle: int = 0) -> dict:
+        """Set a target temperature; 0 turns the heater off. ``heater`` is nozzle (0-320 °C;
+        nozzle 0 is the right or only one, 1 the left), bed (0-140) or chamber (0-65, only
+        models with a chamber heater; Bambuddy answers 400 for the others)."""
+        params = {"target": str(int(target))}
+        if heater == "nozzle":
+            params["nozzle"] = str(int(nozzle))
+        return self._json("POST", f"/printers/{int(printer_id)}/temperature/{heater}", params=params)
+
+    # Motion.
+    # Bambuddy sends each as G91 / G1 ... / G90 over MQTT (routes/printers.py). Nothing
+    # clamps the move: the printer firmware ignores soft endstops for G-code over MQTT.
+
+    def xy_jog(self, printer_id: int, x: float = 0.0, y: float = 0.0) -> dict:
+        """Move the print head by a relative G-code X/Y distance in mm (at most 200)."""
+        return self._json("POST", f"/printers/{int(printer_id)}/xy-jog", params={"x": float(x), "y": float(y)})
+
+    def bed_jog(self, printer_id: int, distance: float) -> dict:
+        """Change the nozzle-bed gap by a relative G-code Z distance in mm: positive opens it,
+        on every model (the bed moves on X1/P1/H2, the head on A1)."""
+        return self._json("POST", f"/printers/{int(printer_id)}/bed-jog", params={"distance": float(distance)})
+
+    def home_axes(self, printer_id: int) -> dict:
+        """The printer's full auto-home (a bare G28, whatever the axes argument says)."""
+        return self._json("POST", f"/printers/{int(printer_id)}/home-axes")
 
     # ---- library and queue ----------------------------------------------------
 

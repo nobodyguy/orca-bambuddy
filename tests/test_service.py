@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 import zipfile
 from types import SimpleNamespace
@@ -298,6 +299,342 @@ class AgentTest(ServiceTestBase):
         self.assertEqual(self.service.agent_command("d", '{"pushing":{"command":"pushall"}}'), bd.OK)
         self.assertEqual(self.service.agent_command("d", '{"print":{"command":"pause"}}'), bd.ERR_NOT_SUPPORTED)
 
+    # -- Device tab moves and homing --
+
+    def motion_requests(self, count, timeout=5.0):
+        """The jog/home requests, once ``count`` of them reached the server (device thread)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            reqs = [r for r in self.server.requests if r["method"] == "POST" and r["path"].startswith("/api/v1/printers/")]
+            if len(reqs) >= count or time.monotonic() > deadline:
+                return [r["path"].removeprefix("/api/v1/printers/") for r in reqs]
+            time.sleep(0.05)
+
+    def test_moves_and_home_go_to_bambuddy_in_click_order(self):
+        self.service.agent_announce()
+        dev = "bambuddy-00M02"
+        self.assertEqual(self.service.agent_move(dev, "X", 10.0), bd.OK)
+        self.assertEqual(self.service.agent_move(dev, "Y", -1.0), bd.OK)
+        self.assertEqual(self.service.agent_move(dev, "Z", -10.0), bd.OK)
+        self.assertEqual(self.service.agent_home(dev, False), bd.OK)
+        self.assertEqual(
+            self.motion_requests(4),
+            ["2/xy-jog?x=10.0&y=0.0", "2/xy-jog?x=0.0&y=-1.0", "2/bed-jog?distance=-10.0", "2/home-axes"],
+        )
+        self.assertEqual(self.host.notes, [])
+
+    def test_extruder_is_not_supported_and_zero_is_no_move(self):
+        self.assertEqual(self.service.agent_move("bambuddy-00M01", "E", 10.0), bd.ERR_NOT_SUPPORTED)
+        self.assertEqual(self.service.agent_move("bambuddy-00M01", "X", 0.0), bd.OK)
+        time.sleep(0.3)
+        self.assertEqual(self.motion_requests(0, timeout=0), [])
+
+    def test_no_homing_while_paused(self):
+        # Paused: OrcaSlicer would home X only, Bambuddy would home every axis.
+        self.assertEqual(self.service.agent_home("bambuddy-00M01", True), bd.ERR_FAILED)
+        self.assertEqual(self.host.notes, [("warning", svc.HOME_WHILE_PAUSED)])
+        time.sleep(0.3)
+        self.assertEqual(self.motion_requests(0, timeout=0), [])
+
+    def test_move_without_control_permission_is_reported_once(self):
+        self.service.agent_announce()
+        self.server.route("POST", "/api/v1/printers/1/xy-jog", status=403,
+                          body={"detail": "API key does not have 'can_control_printer' permission"})
+        for _ in range(3):
+            self.service._control("bambuddy-00M01", "move X by +10 mm", lambda c, pid: c.xy_jog(pid, x=10.0))
+        self.assertEqual(len(self.host.notes), 1)
+        level, text = self.host.notes[0]
+        self.assertEqual(level, "error")
+        self.assertIn("could not move X by +10 mm (X1C Office)", text)
+        self.assertIn("can_control_printer", text)
+        self.assertIn("'Control Printer'", text)
+        # A success ends the streak; the next failure is reported again.
+        self.service._control("bambuddy-00M01", "home the axes", lambda c, pid: c.home_axes(pid))
+        self.service._control("bambuddy-00M01", "move X by +10 mm", lambda c, pid: c.xy_jog(pid, x=10.0))
+        self.assertEqual(len(self.host.notes), 2)
+
+    def test_move_of_an_unknown_printer_or_without_url(self):
+        self.service._control("bambuddy-gone", "home the axes", lambda c, pid: self.fail("sent"))
+        self.assertIn("no longer has this printer", self.host.notes[-1][1])
+        self.service.configure({"base_url": ""})
+        self.service._control("bambuddy-00M01", "home the axes", lambda c, pid: self.fail("sent"))
+        self.assertIn("Bambuddy URL not set", self.host.notes[-1][1])
+
+    def test_move_without_threads(self):
+        service = svc.Service(self.host, self.storage)
+        self.assertEqual(service.agent_move("bambuddy-00M01", "X", 1.0), bd.ERR_FAILED)
+        self.assertIn("background threads", self.host.notes[-1][1])
+
+    # -- Device tab Lamp switch --
+
+    def lamp(self, node, mode):
+        # DevLampCtrl.cpp: what the Lamp switch publishes, once per node
+        return json.dumps({"system": {"command": "ledctrl", "led_node": node, "sequence_id": "1", "led_mode": mode,
+                                      "led_on_time": 500, "led_off_time": 500, "loop_times": 0, "interval_time": 0}})
+
+    def light_requests(self, count, timeout=5.0):
+        """The chamber-light requests, once ``count`` reached the server (device thread)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            reqs = [r["path"] for r in self.server.requests if "/chamber-light" in r["path"]]
+            if len(reqs) >= count or time.monotonic() > deadline:
+                return reqs
+            time.sleep(0.05)
+
+    def test_lamp_switch_is_one_request_to_bambuddy(self):
+        self.service.agent_announce()
+        dev = "bambuddy-00M02"
+        self.assertEqual(self.service.agent_command(dev, self.lamp("chamber_light", "on")), bd.OK)
+        self.assertEqual(self.service.agent_command(dev, self.lamp("chamber_light2", "on")), bd.OK)
+        self.assertEqual(self.service.agent_command(dev, self.lamp("chamber_light", "off")), bd.OK)
+        self.assertEqual(self.service.agent_command(dev, self.lamp("chamber_light2", "off")), bd.OK)
+        time.sleep(0.3)
+        self.assertEqual(self.light_requests(2),
+                         ["/api/v1/printers/2/chamber-light?on=true", "/api/v1/printers/2/chamber-light?on=false"])
+        self.assertEqual(self.host.notes, [])
+
+    def test_other_lights_and_effects_are_not_supported(self):
+        self.assertEqual(self.service.agent_command("d", self.lamp("chamber_light", "flashing")), bd.ERR_NOT_SUPPORTED)
+        self.assertEqual(self.service.agent_command("d", self.lamp("work_light", "on")), bd.ERR_NOT_SUPPORTED)
+        time.sleep(0.3)
+        self.assertEqual(self.light_requests(0, timeout=0), [])
+
+    def test_switched_light_is_shown_until_bambuddy_reports_it(self):
+        self.service.agent_announce()
+        dev = "bambuddy-00M01"
+        self.service.agent.connected = dev
+        self.server.route("GET", "/api/v1/printers/1/status", body={"connected": True, "state": "IDLE", "chamber_light": False})
+        self.assertEqual(self.service.agent_light(dev, "chamber_light", "on"), bd.OK)  # runs on the device thread
+        self.light_requests(1)
+        for _ in range(50):
+            if dev in self.service.agent.requested:
+                break
+            time.sleep(0.05)
+
+        def light():
+            return self.pushes()[-1]["lights_report"][0]["mode"]
+
+        self.service.agent_push_status()
+        self.assertEqual(light(), "on")  # Bambuddy still says off: the switch stays on
+        self.server.route("GET", "/api/v1/printers/1/status", body={"connected": True, "state": "IDLE", "chamber_light": True})
+        self.service.agent_push_status()
+        self.assertEqual(light(), "on")
+        self.assertNotIn(dev, self.service.agent.requested)  # Bambuddy agrees: done
+        self.server.route("GET", "/api/v1/printers/1/status", body={"connected": True, "state": "IDLE", "chamber_light": False})
+        self.service.agent_push_status()
+        self.assertEqual(light(), "off")  # switched at the printer: follow Bambuddy again
+
+    def test_requested_light_expires(self):
+        self.service.agent_announce()
+        dev = "bambuddy-00M01"
+        self.service.agent.connected = dev
+        self.server.route("GET", "/api/v1/printers/1/status", body={"connected": True, "state": "IDLE", "chamber_light": False})
+        self.service.agent.requested[dev] = {"chamber_light": (True, time.monotonic() - 1)}  # never switched
+        self.service.agent_push_status()
+        self.assertEqual(self.pushes()[-1]["lights_report"], [{"node": "chamber_light", "mode": "off"}])
+        self.assertEqual(self.service.agent.requested, {})
+
+    def test_light_without_control_permission_is_reported_once(self):
+        self.service.agent_announce()
+        self.server.route("POST", "/api/v1/printers/1/chamber-light", status=403,
+                          body={"detail": "API key does not have 'can_control_printer' permission"})
+        call = lambda c, pid: c.set_chamber_light(pid, True)  # noqa: E731
+        for _ in range(3):
+            self.service._control("bambuddy-00M01", "turn the light on", call)
+        self.assertEqual(len(self.host.notes), 1)
+        level, text = self.host.notes[0]
+        self.assertEqual(level, "error")
+        self.assertIn("could not turn the light on (X1C Office)", text)
+        self.assertIn("'Control Printer'", text)
+        self.assertEqual(self.service.agent.requested, {})
+        # A success ends the streak; the next failure is reported again.
+        self.server.route("POST", "/api/v1/printers/1/chamber-light", body={"success": True})
+        self.service._control("bambuddy-00M01", "turn the light on", call)
+        self.server.route("POST", "/api/v1/printers/1/chamber-light", status=400, body={"detail": "Printer not connected"})
+        self.service._control("bambuddy-00M01", "turn the light on", call)
+        self.assertEqual(len(self.host.notes), 2)
+        self.assertIn("Printer not connected", self.host.notes[-1][1])
+
+    def test_control_of_an_unknown_printer_or_without_url(self):
+        self.service._control("bambuddy-gone", "turn the light on", lambda c, pid: self.fail("sent"))
+        self.assertIn("no longer has this printer", self.host.notes[-1][1])
+        self.service.configure({"base_url": ""})
+        self.service._control("bambuddy-00M01", "turn the light on", lambda c, pid: self.fail("sent"))
+        self.assertIn("Bambuddy URL not set", self.host.notes[-1][1])
+
+    def test_light_without_threads(self):
+        service = svc.Service(self.host, self.storage)
+        self.assertEqual(service.agent_command("bambuddy-00M01", self.lamp("chamber_light", "on")), bd.ERR_FAILED)
+        self.assertIn("background threads", self.host.notes[-1][1])
+
+    # -- Device tab stop button --
+
+    def stop_requests(self, count, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            reqs = [r["path"] for r in self.server.requests if r["path"].endswith("/print/stop")]
+            if len(reqs) >= count or time.monotonic() > deadline:
+                return reqs
+            time.sleep(0.05)
+
+    def test_stop_button_stops_the_print_in_bambuddy(self):
+        self.service.agent_announce()
+        # MachineObject::command_task_abort, after "Are you sure you want to stop this print?"
+        abort = '{"print": {"command": "stop", "param": "", "sequence_id": "20005"}}'
+        self.assertEqual(self.service.agent_command("bambuddy-00M02", abort), bd.OK)
+        self.assertEqual(self.stop_requests(1), ["/api/v1/printers/2/print/stop"])
+        # MachineObject::command_hms_stop: the Stop of an HMS error dialog
+        hms = '{"print": {"command": "stop", "err": "0300_0100", "param": "reserve", "job_id": "7", "sequence_id": "20006"}}'
+        self.assertEqual(self.service.agent_command("bambuddy-00M02", hms), bd.OK)
+        self.assertEqual(len(self.stop_requests(2)), 2)
+        self.assertEqual(self.host.notes, [])
+
+    def test_stop_failure_is_reported(self):
+        self.service.agent_announce()
+        self.server.route("POST", "/api/v1/printers/1/print/stop", status=403,
+                          body={"detail": "API key does not have 'can_control_printer' permission"})
+        self.service._control("bambuddy-00M01", "stop the print", lambda c, pid: c.stop_print(pid))
+        text = self.host.notes[-1][1]
+        self.assertIn("could not stop the print (X1C Office)", text)
+        self.assertIn("'Control Printer'", text)
+
+    def test_pause_and_resume_are_still_not_supported(self):
+        for command in ("pause", "resume"):
+            msg = json.dumps({"print": {"command": command, "param": "", "sequence_id": "1"}})
+            self.assertEqual(self.service.agent_command("bambuddy-00M01", msg), bd.ERR_NOT_SUPPORTED)
+
+    # -- Device tab speed --
+
+    def speed(self, level):
+        # MachineObject::command_set_printing_speed
+        return json.dumps({"print": {"command": "print_speed", "sequence_id": "1", "param": str(level)}})
+
+    def speed_requests(self, count, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            reqs = [r["path"] for r in self.server.requests if "/print-speed" in r["path"]]
+            if len(reqs) >= count or time.monotonic() > deadline:
+                return reqs
+            time.sleep(0.05)
+
+    def test_speed_popup_is_one_request_to_bambuddy(self):
+        self.service.agent_announce()
+        dev = "bambuddy-00M02"
+        self.assertEqual(self.service.agent_command(dev, self.speed(3)), bd.OK)
+        self.assertEqual(self.service.agent_command(dev, self.speed(1)), bd.OK)
+        self.assertEqual(self.speed_requests(2),
+                         ["/api/v1/printers/2/print-speed?mode=3", "/api/v1/printers/2/print-speed?mode=1"])
+        self.assertEqual(self.host.notes, [])
+
+    def test_unknown_speed_level_is_not_supported(self):
+        self.assertEqual(self.service.agent_command("d", self.speed(5)), bd.ERR_NOT_SUPPORTED)
+        self.assertEqual(self.service.agent_command("d", '{"print": {"command": "print_speed"}}'), bd.ERR_NOT_SUPPORTED)
+        time.sleep(0.3)
+        self.assertEqual(self.speed_requests(0, timeout=0), [])
+
+    def test_set_speed_is_shown_until_bambuddy_reports_it(self):
+        self.service.agent_announce()
+        dev = "bambuddy-00M01"
+        self.service.agent.connected = dev
+        status = {"connected": True, "state": "RUNNING", "speed_level": 2, "chamber_light": False}
+        self.server.route("GET", "/api/v1/printers/1/status", body=status)
+        self.service.agent_speed(dev, 4)
+        self.speed_requests(1)
+        for _ in range(50):
+            if dev in self.service.agent.requested:
+                break
+            time.sleep(0.05)
+        self.service.agent_push_status()
+        self.assertEqual((self.pushes()[-1]["spd_lvl"], self.pushes()[-1]["spd_mag"]), (4, 166))  # held
+        self.server.route("GET", "/api/v1/printers/1/status", body={**status, "speed_level": 4})
+        self.service.agent_push_status()
+        self.assertNotIn(dev, self.service.agent.requested)  # Bambuddy agrees: done
+        self.server.route("GET", "/api/v1/printers/1/status", body=status)
+        self.service.agent_push_status()
+        self.assertEqual(self.pushes()[-1]["spd_lvl"], 2)  # changed at the printer: follow Bambuddy
+
+    def test_held_controls_are_independent(self):
+        self.service.agent_announce()
+        dev = "bambuddy-00M01"
+        self.service.agent.connected = dev
+        now = time.monotonic()
+        self.service.agent.requested[dev] = {"chamber_light": (True, now + 60), "speed_level": (3, now - 1)}
+        self.server.route("GET", "/api/v1/printers/1/status",
+                          body={"connected": True, "state": "RUNNING", "speed_level": 2, "chamber_light": False})
+        self.service.agent_push_status()
+        p = self.pushes()[-1]
+        self.assertEqual((p["lights_report"][0]["mode"], p["spd_lvl"]), ("on", 2))  # light held, speed expired
+        self.assertEqual(list(self.service.agent.requested[dev]), ["chamber_light"])
+
+    def test_speed_without_control_permission(self):
+        self.service.agent_announce()
+        self.server.route("POST", "/api/v1/printers/1/print-speed", status=403,
+                          body={"detail": "API key does not have 'can_control_printer' permission"})
+        self.service._control("bambuddy-00M01", "set the speed to 166 %", lambda c, pid: c.set_print_speed(pid, 4))
+        self.assertIn("could not set the speed to 166 % (X1C Office)", self.host.notes[-1][1])
+        self.assertIn("'Control Printer'", self.host.notes[-1][1])
+        self.assertEqual(self.service.agent.requested, {})
+
+    # -- Device tab temperatures --
+
+    def temp_requests(self, count, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            reqs = [r["path"] for r in self.server.requests if "/temperature/" in r["path"]]
+            if len(reqs) >= count or time.monotonic() > deadline:
+                return reqs
+            time.sleep(0.05)
+
+    def test_bed_nozzle_and_chamber_targets_go_to_bambuddy(self):
+        self.service.agent_announce()
+        dev = "bambuddy-00M02"
+        self.assertEqual(self.service.agent_temperature(dev, "bed", 65), bd.OK)  # command_set_bed
+        self.assertEqual(self.service.agent_temperature(dev, "nozzle", 230), bd.OK)  # command_set_nozzle
+        chamber = '{"print": {"sequence_id": "3", "command": "set_ctt", "ctt_val": 40}}'
+        self.assertEqual(self.service.agent_command(dev, chamber), bd.OK)
+        self.assertEqual(self.temp_requests(3), ["/api/v1/printers/2/temperature/bed?target=65",
+                                                 "/api/v1/printers/2/temperature/nozzle?target=230&nozzle=0",
+                                                 "/api/v1/printers/2/temperature/chamber?target=40"])
+        self.assertEqual(self.host.notes, [])
+
+    def test_bad_temperature_commands_are_not_supported(self):
+        bad = '{"print": {"command": "set_nozzle_temp", "extruder_index": 3, "target_temp": 200}}'
+        self.assertEqual(self.service.agent_command("d", bad), bd.ERR_NOT_SUPPORTED)
+        self.assertEqual(self.service.agent_temperature("d", "bed", -1), bd.ERR_NOT_SUPPORTED)
+        self.assertEqual(self.service.agent_temperature("d", "bed", True), bd.ERR_NOT_SUPPORTED)
+        self.assertEqual(self.service.agent_temperature("d", "hotbed", 60), bd.ERR_NOT_SUPPORTED)
+        time.sleep(0.3)
+        self.assertEqual(self.temp_requests(0, timeout=0), [])
+
+    def test_set_target_is_shown_until_bambuddy_reports_it(self):
+        self.service.agent_announce()
+        dev = "bambuddy-00M01"
+        self.service.agent.connected = dev
+        temps = {"nozzle": 30, "nozzle_target": 0, "bed": 25, "bed_target": 0}
+        self.server.route("GET", "/api/v1/printers/1/status", body={"connected": True, "state": "IDLE", "temperatures": temps})
+        self.service.agent_temperature(dev, "bed", 60)
+        self.temp_requests(1)
+        for _ in range(50):
+            if dev in self.service.agent.requested:
+                break
+            time.sleep(0.05)
+        self.service.agent_push_status()
+        p = self.pushes()[-1]
+        self.assertEqual((p["bed_target_temper"], p["bed_temper"], p["nozzle_target_temper"]), (60.0, 25.0, 0.0))
+        self.assertEqual(self.service.agent.last_status[dev]["temperatures"]["bed_target"], 0)  # not changed in place
+        self.server.route("GET", "/api/v1/printers/1/status",
+                          body={"connected": True, "state": "IDLE", "temperatures": {**temps, "bed_target": 60.0}})
+        self.service.agent_push_status()
+        self.assertNotIn(dev, self.service.agent.requested)  # Bambuddy agrees: done
+
+    def test_temperature_failure_is_reported(self):
+        self.service.agent_announce()
+        self.server.route("POST", "/api/v1/printers/1/temperature/chamber", status=400,
+                          body={"detail": "Model X1C does not have an active chamber heater"})
+        self.service._control("bambuddy-00M01", "set the chamber to 40 °C",
+                              lambda c, pid: c.set_temperature(pid, "chamber", 40))
+        self.assertIn("could not set the chamber to 40 °C (X1C Office): Model X1C does not have", self.host.notes[-1][1])
+
     def run_job(self, kind="print", choose=lambda default: default, **kw):
         self.service.agent_announce()
         updates = []
@@ -375,6 +712,24 @@ class DualHotendAgentTest(unittest.TestCase):
         x1c = self.push("bambuddy-00M01")
         self.assertNotIn("device", x1c)
         self.assertNotIn("cfg", x1c)
+
+    def test_two_nozzle_targets(self):
+        # StatusPanel on_set_nozzle_temp: both hotends of a two-nozzle printer use set_nozzle_temp.
+        self.service._fetch_printers(self.service.client)
+        dev = "bambuddy-0948H2D"
+        self.push(dev)  # learns that the printer has two hotends
+        self.service._submit_control = lambda d, what, call: self.service._control(d, what, call) or bd.OK
+        for index, target in ((0, 250), (1, 190)):
+            msg = json.dumps({"print": {"sequence_id": "1", "command": "set_nozzle_temp",
+                                        "extruder_index": index, "target_temp": target}})
+            self.assertEqual(self.service.agent_command(dev, msg), bd.OK)
+        paths = [r["path"] for r in self.server.requests if "/temperature/" in r["path"]]
+        self.assertEqual(paths, ["/api/v1/printers/4/temperature/nozzle?target=250&nozzle=0",
+                                 "/api/v1/printers/4/temperature/nozzle?target=190&nozzle=1"])
+        extruders = self.push(dev)["device"]["extruder"]["info"]
+        # Bambuddy still reports right 0 / left 220: the new targets are held (temp = target << 16 | current).
+        self.assertEqual([e["temp"] >> 16 for e in extruders], [250, 190])
+        self.assertEqual(self.service.host.notes, [])
 
     def test_offline_two_hotend_printer_keeps_two_hotends(self):
         self.service._fetch_printers(self.service.client)

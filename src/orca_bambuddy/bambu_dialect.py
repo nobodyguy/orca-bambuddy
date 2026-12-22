@@ -112,6 +112,10 @@ def is_dual(printer: dict | None, status: dict | None) -> bool:
     return len((status or {}).get("extruder_slots") or {}) >= 2
 
 
+# Speed level (DevDefs.h DevPrintingSpeedLevel: 1 silent, 2 standard, 3 sport, 4 ludicrous) to
+# the percentage Bambu printers report as spd_mag; Bambuddy's printer card uses the same.
+SPEED_MAGNITUDES = {1: 50, 2: 100, 3: 124, 4: 166}
+
 # OrcaSlicer's AMS type ids (DevFilaSystem.cpp): 1 AMS, 3 AMS 2 Pro (n3f), 4 AMS HT (n3s).
 AMS_TYPES = {"ams": 1, "n3f": 3, "n3s": 4}
 
@@ -123,6 +127,21 @@ def _ams_info(unit: dict, extruder_map: dict) -> str:
     extruder = extruder_map.get(str(unit.get("id", 0)))
     extruder = extruder if extruder in (0, 1) else 0
     return format(kind | extruder << 8, "x")
+
+
+def _humidity(unit: dict) -> dict:
+    """humidity and humidity_raw of an ams[] entry. Bambuddy's humidity is relative humidity in
+    percent (Bambu's humidity_raw); Bambu's humidity is a 1-5 index where 5 is driest.
+    OrcaSlicer draws the letter of a classic AMS from the index and falls back to 1 ("E") for
+    anything outside 1-5 (AMSItem.cpp AMSinfo::get_humidity_display_idx), so the percentage
+    must not go there. The index uses the bands OrcaSlicer itself applies to the percentage of
+    an AMS 2 Pro or HT. Without a reading both are left out and OrcaSlicer keeps its last value."""
+    percent = _num(unit.get("humidity"))
+    if percent is None:
+        return {}
+    percent = max(0, min(100, round(percent)))
+    level = 5 - min(4, percent // 20)  # <20 % 5, <40 % 4, <60 % 3, <80 % 2, else 1
+    return {"humidity": str(level), "humidity_raw": str(percent)}
 
 
 def _ams(status: dict, dual: bool = False) -> dict | None:
@@ -155,7 +174,7 @@ def _ams(status: dict, dual: bool = False) -> dict | None:
             trays.append(entry)
         if uid < 4:
             exist_bits |= 1 << uid
-        entry = {"id": str(uid), "humidity": str(unit.get("humidity") or ""), "temp": str(unit.get("temp") or ""), "tray": trays}
+        entry = {"id": str(uid), **_humidity(unit), "temp": str(unit.get("temp") or ""), "tray": trays}
         if dual:
             entry["info"] = _ams_info(unit, status.get("ams_extruder_map") or {})
         ams_list.append(entry)
@@ -291,6 +310,10 @@ def push_status(status: dict, sequence: int, dual: bool = False) -> str:
     ):
         if _num(temps.get(src)) is not None:
             p[dst] = float(temps[src])
+    if _num(temps.get("chamber_target")) is not None:
+        # The chamber field's target (DeviceManager.cpp / DevChamber.cpp read ctt); editable only
+        # where OrcaSlicer's printer profile has support_chamber_temp_edit.
+        p["ctt"] = float(temps["chamber_target"])
     nozzles = status.get("nozzles") or []
     if nozzles and nozzles[0].get("nozzle_diameter"):
         p["nozzle_diameter"] = str(nozzles[0]["nozzle_diameter"])
@@ -306,12 +329,80 @@ def push_status(status: dict, sequence: int, dual: bool = False) -> str:
         ids = [t.get("id") for t in status.get("vt_tray") or []]
         if ids:
             p["vt_tray"] = _external_spool(status, 254 if 254 in ids else ids[0])
+    if status.get("connected") and isinstance(status.get("chamber_light"), bool):
+        # The Device tab's Lamp switch (DeviceManager.cpp lights_report, DevLamp). The cfg bit 7
+        # would override it, but OrcaSlicer reads cfg only when it is not empty.
+        p["lights_report"] = [{"node": "chamber_light", "mode": "on" if status["chamber_light"] else "off"}]
+    level = _num(status.get("speed_level"))
+    if status.get("connected") and level in SPEED_MAGNITUDES:
+        # The Device tab's speed button shows spd_mag as its label and the popup preselects
+        # spd_lvl (StatusPanel on_switch_speed, DevPrintOptionsParser::Parse). Bambuddy reports
+        # only the level. The two-nozzle push's empty cfg overrides spd_lvl with 0 (the parser
+        # reads the level from cfg bits 8-10 whenever cfg is present), so there the popup
+        # preselects Standard while the label is still right.
+        p["spd_lvl"] = int(level)
+        p["spd_mag"] = SPEED_MAGNITUDES[int(level)]
     ams = _ams(status, dual)
     if ams:
         p["ams"] = ams
     if dual:
         p.update(dual_fields(status))
     return json.dumps({"print": p})
+
+
+MOVE_AXES = ("X", "Y", "Z")
+
+
+def axis_distance(axis: str, unit: float, input_val: float, is_core_xy: bool) -> float:
+    """The G-code distance (mm) of a Device tab move, as OrcaSlicer's own command_axis_control
+    computes it (IPrinterAgent.hpp, the same on 2.5.0-alpha, -beta and -rc): the button's value
+    times the unit, Y and Z inverted unless the printer is CoreXY, one decimal."""
+    value = -input_val if not is_core_xy and axis in ("Y", "Z") else input_val
+    return round(value * unit, 1)
+
+
+def led_control(json_str: str) -> tuple[str, str]:
+    """(led_node, led_mode) of a system.ledctrl command, e.g. ("chamber_light", "on").
+    OrcaSlicer's Lamp switch sends one for chamber_light and one for chamber_light2
+    (DevLampCtrl.cpp CtrlSetChamberLight)."""
+    try:
+        body = json.loads(json_str).get("system") or {}
+    except (ValueError, AttributeError):
+        return ("", "")
+    node, mode = body.get("led_node"), body.get("led_mode")
+    return (node if isinstance(node, str) else "", mode if isinstance(mode, str) else "")
+
+
+def print_speed_level(json_str: str) -> int:
+    """The level of a print.print_speed command (MachineObject::command_set_printing_speed:
+    param "1".."4"), or 0 if it carries none."""
+    try:
+        param = (json.loads(json_str).get("print") or {}).get("param")
+        level = int(param)
+    except (ValueError, TypeError, AttributeError):
+        return 0
+    return level if level in SPEED_MAGNITUDES else 0
+
+
+def temperature_command(json_str: str) -> tuple[str, int, int] | None:
+    """(heater, target, nozzle) of a raw temperature command, or None. The Device tab sends a
+    two-nozzle printer's nozzle as set_nozzle_temp with extruder_index (0 right, 1 left) and
+    target_temp (MachineObject::command_set_nozzle_new), the chamber as set_ctt with ctt_val
+    (MachineObject::command_set_chamber). Bed and one-nozzle targets are agent methods."""
+    try:
+        body = json.loads(json_str).get("print") or {}
+    except (ValueError, AttributeError):
+        return None
+    command = body.get("command")
+    if command == "set_nozzle_temp":
+        heater, target, nozzle = "nozzle", body.get("target_temp"), body.get("extruder_index")
+    elif command == "set_ctt":
+        heater, target, nozzle = "chamber", body.get("ctt_val"), 0
+    else:
+        return None
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (target, nozzle)) or nozzle > 1:
+        return None
+    return heater, target, nozzle
 
 
 def command_of(json_str: str) -> tuple[str, str]:

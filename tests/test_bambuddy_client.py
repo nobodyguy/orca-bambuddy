@@ -1,11 +1,17 @@
+import contextlib
+import errno
 import json
 import os
+import socket
+import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from fakes import FIXTURES, FakeServer, bambuddy_routes
 
+from orca_bambuddy import bambuddy as bb
 from orca_bambuddy.bambuddy import BambuddyClient, BambuddyError, Connection, normalize_base_url, parse_extra_headers
 from orca_bambuddy.service import test_connection as run_connection_test
 
@@ -273,6 +279,77 @@ class ClientTest(unittest.TestCase):
             self.client().open_camera_stream(1)
         self.assertIn("text/html", e.exception.message)
 
+    # -- motion --
+
+    def test_jog_and_home_requests(self):
+        c = self.client()
+        c.xy_jog(1, x=-10.0)
+        c.bed_jog(1, 1.0)
+        c.home_axes(1)
+        reqs = self.server.requests[-3:]
+        self.assertEqual([r["method"] for r in reqs], ["POST"] * 3)
+        self.assertEqual(
+            [r["path"] for r in reqs],
+            ["/api/v1/printers/1/xy-jog?x=-10.0&y=0.0", "/api/v1/printers/1/bed-jog?distance=1.0", "/api/v1/printers/1/home-axes"],
+        )
+        self.assertTrue(all(r["headers"]["X-API-Key"] == KEY for r in reqs))
+
+    def test_jog_without_control_permission(self):
+        self.server.route("POST", "/api/v1/printers/1/xy-jog", status=403,
+                          body={"detail": "API key does not have 'can_control_printer' permission"})
+        with self.assertRaises(BambuddyError) as e:
+            self.client().xy_jog(1, y=1.0)
+        self.assertEqual(e.exception.kind, "permission")
+        self.assertIn("can_control_printer", e.exception.message)
+
+    # -- printer control --
+
+    def test_chamber_light_request(self):
+        c = self.client()
+        c.set_chamber_light(1, True)
+        c.set_chamber_light(1, False)
+        reqs = self.server.requests[-2:]
+        self.assertEqual([(r["method"], r["path"]) for r in reqs], [
+            ("POST", "/api/v1/printers/1/chamber-light?on=true"), ("POST", "/api/v1/printers/1/chamber-light?on=false")])
+        self.assertTrue(all(r["headers"]["X-API-Key"] == KEY for r in reqs))
+
+    def test_chamber_light_without_control_permission(self):
+        self.server.route("POST", "/api/v1/printers/1/chamber-light", status=403,
+                          body={"detail": "API key does not have 'can_control_printer' permission"})
+        with self.assertRaises(BambuddyError) as e:
+            self.client().set_chamber_light(1, True)
+        self.assertEqual(e.exception.kind, "permission")
+        self.assertIn("can_control_printer", e.exception.message)
+
+    def test_stop_print_request(self):
+        self.client().stop_print(1)
+        r = self.server.requests[-1]
+        self.assertEqual((r["method"], r["path"]), ("POST", "/api/v1/printers/1/print/stop"))
+        self.assertEqual(r["headers"]["X-API-Key"], KEY)
+
+    def test_print_speed_request(self):
+        self.client().set_print_speed(1, 4)
+        r = self.server.requests[-1]
+        self.assertEqual((r["method"], r["path"]), ("POST", "/api/v1/printers/1/print-speed?mode=4"))
+        self.assertEqual(r["headers"]["X-API-Key"], KEY)
+
+    def test_temperature_requests(self):
+        c = self.client()
+        c.set_temperature(1, "nozzle", 220, nozzle=1)
+        c.set_temperature(1, "bed", 60)
+        c.set_temperature(1, "chamber", 0)
+        self.assertEqual([(r["method"], r["path"]) for r in self.server.requests[-3:]], [
+            ("POST", "/api/v1/printers/1/temperature/nozzle?target=220&nozzle=1"),
+            ("POST", "/api/v1/printers/1/temperature/bed?target=60"),
+            ("POST", "/api/v1/printers/1/temperature/chamber?target=0")])
+
+    def test_temperature_out_of_range(self):
+        self.server.route("POST", "/api/v1/printers/1/temperature/bed", status=422, body={"detail": [
+            {"type": "less_than_equal", "loc": ["query", "target"], "msg": "Input should be less than or equal to 140"}]})
+        with self.assertRaises(BambuddyError) as e:
+            self.client().set_temperature(1, "bed", 150)
+        self.assertIn("less than or equal to 140", e.exception.message)
+
     # -- Test connection report --
 
     def test_connection_report_all_good(self):
@@ -288,6 +365,14 @@ class ClientTest(unittest.TestCase):
         text = " ".join(t for _, t in r["lines"])
         self.assertIn("can_manage_library", text)
         self.assertIn("can_queue", text)
+
+    def test_connection_report_without_control_is_only_a_warning(self):
+        bambuddy_routes(self.server, permissions=["printers:read", "queue:read", "camera:view", "library:upload", "queue:create"])
+        r = run_connection_test(self.client())
+        self.assertTrue(r["ok"])
+        warning = [t for level, t in r["lines"] if level == "warn"]
+        self.assertEqual(len(warning), 1)
+        self.assertIn("'Control Printer' (can_control_printer)", warning[0])
 
     def test_connection_report_lists_extra_headers_and_skipped_lines(self):
         conn = Connection(self.server.url, api_key=KEY, timeout=5, extra_headers=(("X-Proxy-Token", "s3cret"),),
@@ -334,3 +419,118 @@ class TlsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+_AUDIT_EVENTS: list | None = None  # set to a list to record socket events (the hook stays installed)
+
+
+def _record_audit(event, args):
+    if _AUDIT_EVENTS is not None and event in ("socket.getaddrinfo", "socket.connect"):
+        _AUDIT_EVENTS.append((event, args[0] if event == "socket.getaddrinfo" else args[1]))
+
+
+sys.addaudithook(_record_audit)
+
+
+class _NeverConnects(socket.socket):
+    """A stand-in for an address family whose route goes nowhere: a listening socket is never
+    reported writable, so the attempt stays pending like an unanswered SYN."""
+
+    def connect_ex(self, address):
+        self.bind(("127.0.0.1", 0))
+        self.listen()
+        return errno.EINPROGRESS
+
+
+class StaggeredConnectTest(unittest.TestCase):
+    """bambuddy._connect: a dead address family must not cost the full timeout (RFC 8305)."""
+
+    def setUp(self):
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        bb._last_good.clear()
+
+    def tearDown(self):
+        self.listener.close()
+        bb._last_good.clear()
+
+    def dead_ipv6(self):
+        """getaddrinfo answers IPv6 first (as for a Cloudflare host); IPv6 never connects."""
+        v6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", self.port, 0, 0))
+        v4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", self.port))
+        real = socket.socket
+
+        def make(family=socket.AF_INET, kind=socket.SOCK_STREAM, *args):
+            return _NeverConnects(socket.AF_INET, kind) if family == socket.AF_INET6 else real(family, kind, *args)
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(bb.socket, "getaddrinfo", return_value=[v6, v6, v4, v4]))
+        stack.enter_context(mock.patch.object(bb.socket, "socket", side_effect=make))
+        return stack
+
+    def test_a_dead_family_costs_only_the_attempt_delay(self):
+        with self.dead_ipv6():
+            start = time.monotonic()
+            sock = bb._connect(("localhost", self.port), timeout=8)
+            elapsed = time.monotonic() - start
+        with sock:
+            self.assertEqual(sock.getpeername(), ("127.0.0.1", self.port))
+            self.assertEqual(sock.gettimeout(), 8)  # blocking again, with the request timeout
+        self.assertLess(elapsed, 2.0)  # not 2 x 8 s
+        self.assertEqual(bb._last_good[("localhost", self.port)], socket.AF_INET)
+
+    def test_the_family_that_worked_is_tried_first(self):
+        bb._last_good[("localhost", self.port)] = socket.AF_INET
+        with self.dead_ipv6(), mock.patch.object(bb, "CONNECT_ATTEMPT_DELAY_S", 30):
+            start = time.monotonic()
+            with bb._connect(("localhost", self.port), timeout=8) as sock:
+                self.assertEqual(sock.getpeername(), ("127.0.0.1", self.port))
+            self.assertLess(time.monotonic() - start, 2.0)  # did not wait for IPv6
+
+    def test_only_dead_families_time_out(self):
+        with self.dead_ipv6(), mock.patch.object(bb.socket, "getaddrinfo",
+                                                 return_value=[(socket.AF_INET6, 1, 6, "", ("2001:db8::1", 1, 0, 0))]):
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                bb._connect(("localhost", self.port), timeout=0.5)
+            self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_audited_targets_are_the_host_never_an_ip(self):
+        # OrcaSlicer 2.5.0-beta and later judge these events from plugin code on their own target;
+        # an IP address would ask the user about every address of the host.
+        global _AUDIT_EVENTS
+        _AUDIT_EVENTS = []
+        try:
+            with bb._connect(("localhost", self.port), timeout=5):
+                pass
+            events = list(_AUDIT_EVENTS)
+        finally:
+            _AUDIT_EVENTS = None
+        self.assertIn(("socket.getaddrinfo", "localhost"), events)
+        connects = [target for event, target in events if event == "socket.connect"]
+        self.assertTrue(connects)
+        self.assertTrue(all(target[0] == "localhost" for target in connects), connects)
+
+    def test_refused_everywhere_is_a_refused_connection(self):
+        closed = socket.create_server(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        with self.assertRaises(ConnectionRefusedError):
+            bb._connect(("127.0.0.1", port), timeout=5)
+
+    def test_family_order(self):
+        v6, v4 = (socket.AF_INET6, 1, 6, "", ("2001:db8::1", 443, 0, 0)), (socket.AF_INET, 1, 6, "", ("192.0.2.10", 443))
+        self.assertEqual(bb._families([v6, v6, v4, v4]), [socket.AF_INET6, socket.AF_INET])
+        self.assertEqual(bb._families([v6, v4], first=socket.AF_INET), [socket.AF_INET, socket.AF_INET6])
+        self.assertEqual(bb._families([v4], first=socket.AF_INET6), [socket.AF_INET])
+
+    def test_the_client_uses_it(self):
+        server = FakeServer()
+        try:
+            bambuddy_routes(server)
+            client = BambuddyClient(Connection(base_url=server.url, api_key=KEY))
+            with mock.patch.object(bb, "_connect", wraps=bb._connect) as connect:
+                client.printers()
+            connect.assert_called_once()
+        finally:
+            server.close()
